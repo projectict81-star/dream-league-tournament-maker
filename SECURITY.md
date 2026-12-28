@@ -71,8 +71,10 @@ This document describes the security controls, anti-fraud protections, database 
 
 - Comprehensive `.gitignore` blocks `.env*` (except `.env.example`), `*.pem`, `*.key`, `*serviceAccount*`, `firebase-adminsdk-*.json`, and `data/` runtime ledgers.
 - `.github/dependabot.yml` schedules weekly dependency updates.
-- `.github/workflows/security.yml` runs TypeScript checks and secret pattern scans on every push and pull request.
+- `.github/workflows/security.yml` runs reproducible `npm ci`, TypeScript, build, dependency-audit, and Gitleaks checks on pushes and pull requests.
+- `package.json` overrides Workbox's vulnerable transitive `glob`/`minimatch` releases with patched versions until upstream updates its dependency ranges; the PWA production build is verified against the override.
 - If a real secret is ever committed to Git history, **rotate/revoke it immediately** in the provider console — deleting it from the latest commit alone is not sufficient.
+- Firebase browser API keys are public identifiers, not server secrets. Keep them out of source control, supply `VITE_FIREBASE_API_KEY` through the local/deployment environment, and restrict the key by allowed APIs and HTTP referrers in Google Cloud.
 
 ---
 
