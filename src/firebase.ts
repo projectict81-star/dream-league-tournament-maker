@@ -5,11 +5,16 @@ import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import { getAnalytics, isSupported } from 'firebase/analytics';
 import firebaseConfig from '../firebase-applet-config.json';
 
+const appConfig = {
+  ...firebaseConfig,
+  apiKey: (import.meta.env.VITE_FIREBASE_API_KEY || '').trim(),
+};
+
 export const isFirebaseConfigured = Boolean(
-  firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId
+  appConfig.apiKey && appConfig.projectId && appConfig.appId
 );
 
-const app = initializeApp(firebaseConfig);
+const app = initializeApp(appConfig);
 
 // Optional Firebase App Check (activates automatically once VITE_FIREBASE_APPCHECK_SITE_KEY is configured)
 const appCheckSiteKey = (import.meta.env.VITE_FIREBASE_APPCHECK_SITE_KEY || '').trim();
@@ -25,7 +30,7 @@ if (typeof window !== 'undefined' && appCheckSiteKey) {
 }
 
 export const auth = getAuth(app);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = getFirestore(app, appConfig.firestoreDatabaseId);
 
 export enum OperationType {
   CREATE = 'create',

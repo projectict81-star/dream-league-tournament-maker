@@ -4,29 +4,56 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   security:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Pin npm version
+        run: |
+          npm install --global npm@10.9.4
+          test "$(npm --version)" = "10.9.4"
+
+      - name: Scan workspace for accidental secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=8.30.1
+          archive="gitleaks_${version}_linux_x64.tar.gz"
+          curl --fail --silent --show-error --location \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${version}/${archive}" \
+            --output "$RUNNER_TEMP/${archive}"
+          printf '%s  %s\n' \
+            '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb' \
+            "$RUNNER_TEMP/${archive}" | sha256sum --check --status
+          mkdir -p "$RUNNER_TEMP/gitleaks"
+          tar -xzf "$RUNNER_TEMP/${archive}" -C "$RUNNER_TEMP/gitleaks" gitleaks
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/gitleaks/gitleaks" dir --redact --no-banner .
 
       - name: Install dependencies
-        run: npm install --ignore-scripts
+        run: npm ci --no-audit
 
       - name: TypeScript safety check
-        run: npm run lint
+        run: npm run typecheck
 
-      - name: Scan for accidental secrets
-        run: |
-          if grep -rnIE 'AIzaSy[A-Za-z0-9_-]{30,}|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|BEGIN (RSA )?PRIVATE KEY|service_account' src server.ts index.html; then
-            echo "ERROR: Possible secret detected in source code!"
-            exit 1
-          fi
-          echo "Secret pattern scan passed."
+      - name: Scan dependency vulnerabilities
+        run: npm audit --audit-level=low
+
+      - name: Verify application build
+        run: npm run build
