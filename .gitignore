@@ -1,0 +1,40 @@
+# Dependencies & Build Outputs
+node_modules/
+build/
+dist/
+dev-dist/
+coverage/
+*.tsbuildinfo
+
+# Environment & Secrets (NEVER commit real credentials)
+.env
+.env.*
+.env.local
+.env.*.local
+!.env.example
+
+# Keys, Certificates & Service Accounts
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*serviceAccount*.json
+*service-account*.json
+*credentials*.json
+firebase-adminsdk-*.json
+
+# Local Runtime Data & Security Ledger
+data/
+*.sqlite
+*.sqlite3
+*.db
+
+# Logs & OS Files
+*.log
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+.firebase/
+.DS_Store
+Thumbs.db

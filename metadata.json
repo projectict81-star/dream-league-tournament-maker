@@ -1,0 +1,6 @@
+{
+  "name": "DLS ARENA",
+  "description": "Competitive Dream League Soccer tournament management platform. Create tournaments, connect with 5-letter match codes, verify scores via dual-player matching or screenshot score reading, and climb leaderboards.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

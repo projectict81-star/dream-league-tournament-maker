@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="DLS ARENA">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0E2654"/>
+      <stop offset="100%" stop-color="#050814"/>
+    </linearGradient>
+    <linearGradient id="cyan" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#33E1FF"/>
+      <stop offset="100%" stop-color="#00A8E8"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFE066"/>
+      <stop offset="100%" stop-color="#F5B400"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#bg)"/>
+  <path d="M256 78 L400 132 L386 300 C376 376 322 418 256 442 C190 418 136 376 126 300 L112 132 Z" fill="#0d132b" stroke="url(#cyan)" stroke-width="18" stroke-linejoin="round"/>
+  <path d="M256 112 L366 154 L356 292 C348 352 306 386 256 408 C206 386 164 352 156 292 L146 154 Z" fill="none" stroke="#2c3a6e" stroke-width="6" stroke-linejoin="round"/>
+  <polygon points="256,158 274,202 320,206 284,236 296,282 256,256 216,282 228,236 192,206 238,202" fill="url(#gold)"/>
+  <rect x="190" y="314" width="132" height="16" rx="8" fill="url(#cyan)"/>
+  <rect x="218" y="344" width="76" height="12" rx="6" fill="#22C55E"/>
+</svg>

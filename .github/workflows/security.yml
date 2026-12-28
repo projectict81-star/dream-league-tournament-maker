@@ -1,0 +1,32 @@
+name: Security Checks
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm install --ignore-scripts
+
+      - name: TypeScript safety check
+        run: npm run lint
+
+      - name: Scan for accidental secrets
+        run: |
+          if grep -rnIE 'AIzaSy[A-Za-z0-9_-]{30,}|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|BEGIN (RSA )?PRIVATE KEY|service_account' src server.ts index.html; then
+            echo "ERROR: Possible secret detected in source code!"
+            exit 1
+          fi
+          echo "Secret pattern scan passed."

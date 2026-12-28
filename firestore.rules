@@ -1,0 +1,442 @@
+rules_version='2';
+service cloud.firestore {
+match /databases/{database}/documents {
+match /{document=**} {allow read,write: if false;}
+function isIn() {return request.auth!=null;}
+function isOwn(uid) {return isIn()&&request.auth.uid==uid;}
+function str(v,lo,hi) {return v is string&&v.size()>=lo&&v.size()<=hi;}
+function hasKeys(d,k) {return d.keys().hasAll(k)&&d.keys().hasOnly(k);}
+function okId(id) {return str(id,1,128)&&id.matches('^[a-zA-Z0-9_-]+$');}
+function okPhone(p) {return str(p,9,16)&&p.matches('^(([+]?256)|0)7[0-9]{8}$');}
+function okTx(t) {return str(t,4,40)&&t.matches('^[A-Z0-9_-]+$');}
+function r(){return request.resource.data;}
+function okScore(v){return v is int&&v>=0&&v<=99;}
+function okHttps(u){return u==''||(str(u,8,500)&&u.matches('^https://.*'));}
+function mHas(id){return exists(/databases/$(database)/documents/matches/$(id));}
+function mData(id){return get(/databases/$(database)/documents/matches/$(id)).data;}
+function tHas(id){return exists(/databases/$(database)/documents/tournaments/$(id));}
+function tData(id){return get(/databases/$(database)/documents/tournaments/$(id)).data;}
+function isMatchP(id){return mHas(id)&&(mData(id).player1Id==request.auth.uid||mData(id).player2Id==request.auth.uid);}
+function okCat(c) {return c in ['General News','Tournament Schedule','Match Updates','Registration Updates','Rule Changes','Emergency Notices','Results and Standings','Important Reminders'];}
+function only(k) {return r().diff(resource.data).affectedKeys().hasOnly(k);}
+function noChg(k) {return !r().diff(resource.data).affectedKeys().hasAny(k);}
+function freshMeta(d) {
+return d.status=='pending'&&d.adminNote==''&&d.reviewedBy==null&&d.reviewedAt==null
+&&d.createdAt==request.time&&d.updatedAt==request.time;
+}
+function revMeta(d) {
+return d.status in ['approved','rejected']&&d.reviewedBy==request.auth.uid
+&&d.reviewedAt==request.time&&d.updatedAt==request.time
+&&only(['status','adminNote','reviewedBy','reviewedAt','updatedAt']);
+}
+function uExists() {return exists(/databases/$(database)/documents/users/$(request.auth.uid));}
+function uData() {return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;}
+function isRootOwner() {
+return isIn()&&request.auth.token.email=='projectict81@gmail.com'&&request.auth.token.email_verified==true;
+}
+function isAppointedSuperAdmin() {
+return isIn()&&exists(/databases/$(database)/documents/superAdmins/$(request.auth.uid))
+&&get(/databases/$(database)/documents/superAdmins/$(request.auth.uid)).data.status=='active';
+}
+function isAdmin() {return isRootOwner()||isAppointedSuperAdmin();}
+function active() {return isIn()&&uExists()&&uData().suspended!=true;}
+function isOrgSuspended() {
+return exists(/databases/$(database)/documents/organizers/$(request.auth.uid))
+&&get(/databases/$(database)/documents/organizers/$(request.auth.uid)).data.status in ['suspended','revoked'];
+}
+function isApprovedOrg() {
+return active()&&!isOrgSuspended()
+&&((exists(/databases/$(database)/documents/organizers/$(request.auth.uid))
+&&get(/databases/$(database)/documents/organizers/$(request.auth.uid)).data.status=='active')
+||uData().role in ['organizer','creator','super_admin','admin']);
+}
+function isCreator(tid) {
+return active()&&!isOrgSuspended()&&tHas(tid)
+&&(tData(tid).creatorId==request.auth.uid
+||tData(tid).get('ownerOrganizerId','')==request.auth.uid
+||request.auth.uid in tData(tid).get('assignedManagers',[]));
+}
+function validInviteMatch(invId,roleType) {
+return okId(invId)&&exists(/databases/$(database)/documents/adminInvitations/$(invId))
+&&request.auth.token.email_verified==true
+&&get(/databases/$(database)/documents/adminInvitations/$(invId)).data.status=='pending'
+&&get(/databases/$(database)/documents/adminInvitations/$(invId)).data.roleType==roleType
+&&get(/databases/$(database)/documents/adminInvitations/$(invId)).data.email==request.auth.token.email.lower();
+}
+function validSub(d) {
+return hasKeys(d,['userId','username','userEmail','plan','amountUgx','durationDays','mtnReceiver','senderPhone','transactionId','note','status','adminNote','reviewedBy','reviewedAt','createdAt','updatedAt'])
+&&str(d.userId,1,128)&&str(d.username,1,40)&&str(d.userEmail,0,120)
+&&d.mtnReceiver=='MTN_MOMO_OFFICIAL'
+&&((d.plan=='weekly'&&d.amountUgx==500&&d.durationDays==7)||(d.plan=='monthly'&&d.amountUgx==3000&&d.durationDays==30))
+&&okPhone(d.senderPhone)&&okTx(d.transactionId)&&str(d.note,0,200)
+&&d.status in ['pending','approved','rejected']&&str(d.adminNote,0,300)
+&&(d.reviewedBy==null||str(d.reviewedBy,0,128))&&(d.reviewedAt==null||d.reviewedAt is timestamp);
+}
+function validDep(d) {
+return hasKeys(d,['tournamentId','tournamentName','organizerId','organizerName','amountUgx','prizeSplit','mtnReceiver','senderPhone','transactionId','note','status','adminNote','reviewedBy','reviewedAt','createdAt','updatedAt'])
+&&okId(d.tournamentId)&&str(d.tournamentName,1,100)&&str(d.organizerId,1,128)&&str(d.organizerName,1,40)
+&&d.amountUgx is int&&d.amountUgx>=5000&&d.amountUgx<=5000000
+&&d.prizeSplit in ['winner_only','top_three']&&d.mtnReceiver=='MTN_MOMO_OFFICIAL'
+&&okPhone(d.senderPhone)&&okTx(d.transactionId)&&str(d.note,0,200)
+&&d.status in ['pending','approved','rejected']&&str(d.adminNote,0,300)
+&&(d.reviewedBy==null||str(d.reviewedBy,0,128))&&(d.reviewedAt==null||d.reviewedAt is timestamp);
+}
+function validDon(d) {
+return hasKeys(d,['userId','username','userEmail','amountUgx','mtnReceiver','senderPhone','transactionId','message','status','adminNote','reviewedBy','reviewedAt','createdAt','updatedAt'])
+&&str(d.userId,1,128)&&str(d.username,1,40)&&str(d.userEmail,0,120)
+&&d.amountUgx is int&&d.amountUgx>=500&&d.amountUgx<=5000000&&d.mtnReceiver=='MTN_MOMO_OFFICIAL'
+&&okPhone(d.senderPhone)&&okTx(d.transactionId)&&str(d.message,0,300)
+&&d.status in ['pending','approved','rejected']&&str(d.adminNote,0,300)
+&&(d.reviewedBy==null||str(d.reviewedBy,0,128))&&(d.reviewedAt==null||d.reviewedAt is timestamp);
+}
+match /superAdmins/{uid} {
+allow read: if okId(uid)&&(isAdmin()||isOwn(uid));
+allow create: if okId(uid)&&(isRootOwner()
+||(isOwn(uid)&&r().uid==uid&&r().status=='active'&&r().get('isRootOwner',false)==false
+&&r().email.lower()==request.auth.token.email.lower()
+&&validInviteMatch(r().get('inviteId',''),'super_admin')
+&&r().appointedAt==request.time&&r().updatedAt==request.time));
+allow update: if okId(uid)&&isAdmin()
+&&resource.data.email.lower()!='projectict81@gmail.com'
+&&r().updatedAt==request.time;
+allow delete: if false;
+}
+match /adminInvitations/{inviteId} {
+allow read: if okId(inviteId)&&(isAdmin()||(isIn()&&resource.data.email==request.auth.token.email.lower()));
+allow create: if okId(inviteId)&&isAdmin()
+&&r().status=='pending'&&r().roleType in ['super_admin','organizer']
+&&r().invitedBy==request.auth.uid&&str(r().email,3,120)
+&&r().createdAt==request.time&&r().updatedAt==request.time;
+allow update: if okId(inviteId)&&(isAdmin()
+||(isIn()&&request.auth.token.email_verified==true
+&&resource.data.status=='pending'
+&&resource.data.email==request.auth.token.email.lower()
+&&only(['status','acceptedBy','updatedAt'])
+&&r().status=='accepted'&&r().acceptedBy==request.auth.uid
+&&r().updatedAt==request.time));
+allow delete: if okId(inviteId)&&isAdmin();
+}
+match /organizers/{uid} {
+allow read: if okId(uid)&&(isAdmin()||isOwn(uid));
+allow create: if okId(uid)&&(isAdmin()
+||(active()&&isOwn(uid)&&r().uid==uid&&r().status=='pending'
+&&r().approvedBy==null&&r().createdAt==request.time&&r().updatedAt==request.time)
+||(active()&&isOwn(uid)&&r().uid==uid&&r().status=='active'
+&&validInviteMatch(r().get('inviteId',''),'organizer')
+&&r().createdAt==request.time&&r().updatedAt==request.time));
+allow update,delete: if okId(uid)&&isAdmin();
+}
+match /tournamentManagers/{docId} {
+allow read: if okId(docId)&&isIn()&&(isAdmin()||resource.data.organizerUid==request.auth.uid);
+allow create,update,delete: if okId(docId)&&isAdmin();
+}
+match /platformSettings/{docId} {
+allow read: if docId=='global';
+allow create,update,delete: if isAdmin()&&docId=='global';
+}
+match /adminAuditLogs/{logId} {
+allow read: if okId(logId)&&isAdmin();
+allow create: if okId(logId)&&r().actorId==request.auth.uid&&r().createdAt==request.time
+&&str(r().reason,0,600)
+&&(isAdmin()||(active()&&!isOrgSuspended()
+&&r().action in ['PLAYER_DISQUALIFIED_TOURNAMENT','PLAYER_REINSTATED_TOURNAMENT']));
+allow update,delete: if false;
+}
+match /platformConfig/{docId} {
+allow read: if docId=='public';
+allow create,update: if isAdmin()&&docId=='public'
+&&hasKeys(r(),['creatorName','creatorTitle','creatorBio','location','updatedAt'])
+&&str(r().creatorName,1,80)&&str(r().creatorTitle,0,100)
+&&str(r().creatorBio,0,800)&&str(r().location,0,80)
+&&r().updatedAt==request.time;
+allow delete: if isAdmin()&&docId=='public';
+}
+match /users/{userId} {
+allow get: if okId(userId)&&(isOwn(userId)||isAdmin());
+allow list: if isAdmin()||(isIn()&&resource.data.role in ['admin','super_admin']);
+allow create: if isOwn(userId)&&okId(userId)
+&&r().role=='player'&&r().suspended==false
+&&r().get('tournamentsPlayed',0)==0&&r().get('tournamentsWon',0)==0
+&&r().get('matchesPlayed',0)==0&&r().get('wins',0)==0
+&&r().get('losses',0)==0&&r().get('draws',0)==0
+&&r().get('totalPoints',0)==0
+&&r().get('subscriptionPlan','none')=='none'
+&&r().get('subscriptionStatus','none')=='none'
+&&r().get('freeTrialUsed',false)==false;
+allow update: if (isAdmin()&&noChg(['playerId'])&&(resource.data.email.lower()!='projectict81@gmail.com'||r().suspended==false))
+||(isOwn(userId)&&okId(userId)&&noChg(['role','suspended','playerId','email','tournamentsPlayed','tournamentsWon','wins','losses','draws','matchesPlayed','totalPoints','lastUpdatedTournamentId','subscriptionPlan','subscriptionStatus','subscriptionExpiresAt','freeTrialUsed']))
+||(active()&&okId(userId)&&only(['tournamentsPlayed','tournamentsWon','wins','losses','draws','matchesPlayed','totalPoints','lastUpdatedTournamentId','updatedAt'])&&isCreator(r().lastUpdatedTournamentId));
+allow delete: if isAdmin()&&okId(userId)&&resource.data.email.lower()!='projectict81@gmail.com';
+}
+match /deviceRegistrations/{deviceId} {
+allow read: if okId(deviceId)&&isAdmin();
+allow write: if false;
+}
+match /trialClaims/{claimId} {
+allow read: if okId(claimId)&&isAdmin();
+allow write: if false;
+}
+match /securityEvents/{eventId} {
+allow read: if okId(eventId)&&isAdmin();
+allow write: if false;
+}
+match /transactionClaims/{txHash} {
+allow get: if okId(txHash)&&isAdmin();
+allow list: if isAdmin();
+allow create: if active()&&okId(txHash)
+&&hasKeys(r(),['userId','kind','createdAt'])
+&&r().userId==request.auth.uid
+&&r().kind in ['subscription','prize_deposit','donation']
+&&r().createdAt==request.time;
+allow update,delete: if false;
+}
+match /subscriptionPayments/{paymentId} {
+allow get: if okId(paymentId)&&(isOwn(resource.data.userId)||isAdmin());
+allow list: if isOwn(resource.data.userId)||isAdmin();
+allow create: if active()&&okId(paymentId)&&validSub(r())
+&&r().userId==request.auth.uid&&freshMeta(r());
+allow update: if isAdmin()&&okId(paymentId)&&resource.data.status=='pending'
+&&validSub(r())&&revMeta(r())
+&&r().userId==resource.data.userId&&r().plan==resource.data.plan
+&&r().amountUgx==resource.data.amountUgx&&r().durationDays==resource.data.durationDays
+&&r().mtnReceiver==resource.data.mtnReceiver&&r().transactionId==resource.data.transactionId;
+allow delete: if false;
+}
+match /prizeDeposits/{depositId} {
+allow get: if okId(depositId)&&(isOwn(resource.data.organizerId)||isAdmin());
+allow list: if isOwn(resource.data.organizerId)||isAdmin();
+allow create: if active()&&okId(depositId)&&validDep(r())
+&&r().organizerId==request.auth.uid&&isCreator(r().tournamentId)
+&&freshMeta(r());
+allow update: if isAdmin()&&okId(depositId)&&resource.data.status=='pending'
+&&validDep(r())&&revMeta(r())
+&&r().tournamentId==resource.data.tournamentId&&r().organizerId==resource.data.organizerId
+&&r().amountUgx==resource.data.amountUgx&&r().prizeSplit==resource.data.prizeSplit
+&&r().mtnReceiver==resource.data.mtnReceiver&&r().transactionId==resource.data.transactionId;
+allow delete: if false;
+}
+match /prizePayouts/{payoutId} {
+allow get: if okId(payoutId)&&(isOwn(resource.data.winnerId)||isAdmin());
+allow list: if isOwn(resource.data.winnerId)||isAdmin();
+allow create: if okId(payoutId)
+&&hasKeys(r(),['tournamentId','tournamentName','winnerId','winnerName','rank','amountUgx','payoutPhone','payoutName','payoutTxId','status','adminNote','paidBy','paidAt','createdAt','updatedAt'])
+&&r().rank in [1,2,3]&&r().amountUgx is int&&r().amountUgx>0
+&&r().payoutPhone==''&&r().payoutName==''&&r().payoutTxId==''
+&&r().status=='awaiting_claim'&&r().adminNote==''
+&&r().paidBy==null&&r().paidAt==null
+&&r().createdAt==request.time&&r().updatedAt==request.time
+&&(isAdmin()||(active()&&isCreator(r().tournamentId)
+&&tData(r().tournamentId).prizeStatus=='funded_locked'));
+allow update: if (isAdmin()&&okId(payoutId)&&only(['payoutTxId','status','adminNote','paidBy','paidAt','updatedAt'])
+&&r().status=='paid'&&okTx(r().payoutTxId)
+&&str(r().adminNote,0,300)&&r().paidBy==request.auth.uid
+&&r().paidAt==request.time&&r().updatedAt==request.time)
+||(isOwn(resource.data.winnerId)&&active()&&okId(payoutId)&&resource.data.status=='awaiting_claim'
+&&only(['payoutPhone','payoutName','status','updatedAt'])&&okPhone(r().payoutPhone)
+&&str(r().payoutName,1,80)&&r().status=='ready_for_payout'
+&&r().updatedAt==request.time);
+allow delete: if isAdmin()&&okId(payoutId);
+}
+match /donations/{donationId} {
+allow get: if okId(donationId)&&(isOwn(resource.data.userId)||isAdmin());
+allow list: if isOwn(resource.data.userId)||isAdmin();
+allow create: if active()&&okId(donationId)&&validDon(r())
+&&r().userId==request.auth.uid&&freshMeta(r());
+allow update: if isAdmin()&&okId(donationId)&&resource.data.status=='pending'
+&&validDon(r())&&revMeta(r())
+&&r().userId==resource.data.userId&&r().amountUgx==resource.data.amountUgx
+&&r().mtnReceiver==resource.data.mtnReceiver&&r().transactionId==resource.data.transactionId;
+allow delete: if false;
+}
+match /leaderboard/{userId} {
+allow read: if isIn();
+allow create: if okId(userId)&&(isAdmin()||(isOwn(userId)
+&&r().get('wins',0)==0&&r().get('losses',0)==0&&r().get('draws',0)==0
+&&r().get('matchesPlayed',0)==0&&r().get('tournamentsPlayed',0)==0
+&&r().get('tournamentsWon',0)==0&&r().get('totalPoints',0)==0));
+allow update: if isAdmin()
+||(isOwn(userId)&&okId(userId)&&noChg(['wins','losses','draws','matchesPlayed','tournamentsPlayed','tournamentsWon','totalPoints','lastUpdatedTournamentId']))
+||(active()&&okId(userId)&&isCreator(r().lastUpdatedTournamentId));
+allow delete: if isAdmin()&&okId(userId);
+}
+match /tournaments/{tournamentId} {
+allow read: if true;
+allow create: if (isAdmin()||isApprovedOrg())&&okId(tournamentId)&&r().creatorId==request.auth.uid
+&&r().get('isSuspended',false)==false
+&&r().get('prizePoolUgx',0) is int
+&&(r().get('prizePoolUgx',0)==0||(r().prizePoolUgx>=5000&&r().prizePoolUgx<=5000000))
+&&((r().get('prizePoolUgx',0)==0&&r().get('prizeStatus','none')=='none')
+||(r().get('prizePoolUgx',0)>=5000&&r().prizeStatus=='awaiting_deposit'))
+&&r().get('prizeDepositTxId','')==''
+&&r().get('prizeLockedAt',null)==null
+&&r().get('prizePaidOutAt',null)==null;
+allow update: if isAdmin()
+||(active()&&!isOrgSuspended()&&okId(tournamentId)
+&&(resource.data.creatorId==request.auth.uid
+||resource.data.get('ownerOrganizerId','')==request.auth.uid
+||request.auth.uid in resource.data.get('assignedManagers',[]))
+&&noChg(['creatorId','ownerOrganizerId','assignedManagers','isSuspended','suspendedReason','suspendedAt','prizePoolUgx','prizeSplit','prizeLockedAt','prizePaidOutAt','prizePayoutProofCount'])
+&&((resource.data.get('prizeStatus','none') in ['none','awaiting_deposit','pending_verification']
+&&r().get('prizeStatus','none')==resource.data.get('prizeStatus','none'))
+||(resource.data.get('prizeStatus','none') in ['awaiting_deposit','pending_verification']
+&&r().prizeStatus=='pending_verification'&&only(['prizeStatus','prizeDepositTxId','updatedAt']))
+||(resource.data.get('prizeStatus','none')=='funded_locked'
+&&only(['status','fixturesGenerated','groupAssignments','knockoutGenerated','championId','championName','prizeStatus','updatedAt'])
+&&r().prizeStatus in ['funded_locked','payout_pending'])))
+||(active()&&okId(tournamentId)&&only(['participantCount','updatedAt'])
+&&r().participantCount is int
+&&r().participantCount>=0
+&&(r().participantCount==resource.data.get('participantCount',0)+1
+||r().participantCount==resource.data.get('participantCount',0)-1));
+allow delete: if okId(tournamentId)&&(isAdmin()||(active()&&!isOrgSuspended()
+&&(resource.data.creatorId==request.auth.uid||resource.data.get('ownerOrganizerId','')==request.auth.uid)
+&&!(resource.data.get('prizeStatus','none') in ['funded_locked','payout_pending','paid_out'])));
+}
+match /tournamentParticipants/{docId} {
+allow read: if isIn();
+allow create: if active()&&okId(docId)&&r().userId==request.auth.uid&&r().status in ['pending','approved'];
+allow update: if isAdmin()
+||(active()&&okId(docId)&&isCreator(resource.data.tournamentId))
+||(active()&&okId(docId)&&resource.data.userId==request.auth.uid&&noChg(['status','groupName','tournamentId','userId','eligibilityStatus','disqualifiedReason']));
+allow delete: if okId(docId)&&(isAdmin()||(active()&&isCreator(resource.data.tournamentId))||isOwn(resource.data.userId));
+}
+match /matches/{matchId} {
+allow read: if isIn();
+allow create: if okId(matchId)&&(isAdmin()||(active()&&isCreator(r().tournamentId)));
+allow update: if isAdmin()
+||(active()&&okId(matchId)&&isCreator(resource.data.tournamentId))
+||(active()&&okId(matchId)&&(resource.data.player1Id==request.auth.uid||resource.data.player2Id==request.auth.uid)
+&&resource.data.status!='Completed'&&resource.data.get('resultStatus','')!='Verified'
+&&noChg(['tournamentId','player1Id','player2Id','stage','statsApplied','statsAppliedSnapshot','verifiedBy','verifiedAt','verificationId','postponed','postponedReason'])
+&&((r().status!='Completed'&&r().get('resultStatus','')!='Verified')
+||(tData(resource.data.tournamentId).get('autoPublishOnMatch',false)==true)));
+allow delete: if okId(matchId)&&(isAdmin()||(active()&&isCreator(resource.data.tournamentId)));
+}
+match /matchSubmissions/{submissionId} {
+allow read: if isIn()&&(isAdmin()||request.auth.uid in resource.data.participants||isCreator(resource.data.tournamentId));
+allow create: if active()&&okId(submissionId)
+&&r().keys().hasAll(['submissionId','matchId','tournamentId','playerId','playerName','playerSlot','participants','playerAScore','playerBScore','penaltyWinnerId','notes','evidenceUrl','entryMethod','extractedSummary','submissionVersion','submittedAt'])
+&&r().keys().hasOnly(['submissionId','matchId','tournamentId','playerId','playerName','playerSlot','participants','playerAScore','playerBScore','penaltyWinnerId','notes','evidenceUrl','entryMethod','extractedSummary','screenshotConfidence','submissionVersion','submittedAt'])
+&&okId(r().matchId)&&okId(r().tournamentId)
+&&r().playerId==request.auth.uid&&request.auth.uid in r().participants
+&&okScore(r().playerAScore)
+&&okScore(r().playerBScore)
+&&r().submissionVersion is int&&r().submissionVersion>=1&&r().submissionVersion<=20
+&&r().entryMethod in ['manual','screenshot_scan']
+&&str(r().notes,0,600)&&str(r().extractedSummary,0,240)
+&&okHttps(r().evidenceUrl)
+&&r().submittedAt==request.time
+&&mHas(r().matchId)&&mData(r().matchId).tournamentId==r().tournamentId
+&&((r().playerSlot=='playerA'&&mData(r().matchId).player1Id==request.auth.uid)
+||(r().playerSlot=='playerB'&&mData(r().matchId).player2Id==request.auth.uid));
+allow update,delete: if false;
+}
+match /matchDisputes/{disputeId} {
+allow read: if isIn()&&(isAdmin()||request.auth.uid in resource.data.participants||isCreator(resource.data.tournamentId));
+allow create: if active()&&okId(disputeId)&&okId(r().matchId)&&okId(r().tournamentId)
+&&r().status in ['Disputed','Awaiting Player Response','Under Organizer Review','Verified','Rejected']
+&&r().createdAt==request.time&&r().updatedAt==request.time
+&&mHas(r().matchId)&&(isAdmin()||isCreator(r().tournamentId)||isMatchP(r().matchId));
+allow update: if okId(disputeId)&&r().updatedAt==request.time
+&&((isAdmin()||(active()&&isCreator(resource.data.tournamentId)))
+&&(!(r().status in ['Verified','Rejected'])||str(r().resolutionReason,3,600))
+||(active()&&resource.data.playerAId==request.auth.uid&&only(['playerAExplanation','updatedAt']))
+||(active()&&resource.data.playerBId==request.auth.uid&&only(['playerBExplanation','updatedAt'])));
+allow delete: if isAdmin()&&okId(disputeId);
+}
+match /matchVerification/{matchId} {
+allow read: if isIn()&&(isAdmin()||request.auth.uid in resource.data.participants||isCreator(resource.data.tournamentId));
+allow create,update: if okId(matchId)&&okId(r().tournamentId)
+&&okScore(r().finalPlayerAScore)&&okScore(r().finalPlayerBScore)
+&&r().verificationStatus in ['Verified','Corrected','Rejected']
+&&str(r().verificationReason,3,600)
+&&r().verifiedAt==request.time&&r().updatedAt==request.time
+&&(isAdmin()||(active()&&isCreator(r().tournamentId)&&r().verifiedBy==request.auth.uid)
+||(active()&&r().verifiedBy=='auto-policy'&&r().verificationStatus=='Verified'&&resource==null
+&&isMatchP(matchId)
+&&tData(r().tournamentId).get('autoPublishOnMatch',false)==true));
+allow delete: if false;
+}
+match /matchAuditLogs/{logId} {
+allow read: if isIn()&&(isAdmin()||request.auth.uid in resource.data.participants||isCreator(resource.data.tournamentId));
+allow create: if active()&&okId(logId)&&okId(r().matchId)&&okId(r().tournamentId)
+&&r().actorId==request.auth.uid&&r().createdAt==request.time
+&&str(r().details,1,800)&&str(r().reason,0,600)
+&&(isAdmin()||isCreator(r().tournamentId)||isMatchP(r().matchId));
+allow update,delete: if false;
+}
+match /matchResults/{resultId} {
+allow read: if isIn();
+allow create: if active()&&okId(resultId)&&r().submittedBy==request.auth.uid&&r().status in ['Awaiting Verification','Disputed'];
+allow update: if isAdmin()
+||(active()&&okId(resultId)&&isCreator(resource.data.tournamentId))
+||(active()&&okId(resultId)&&(resource.data.player1Id==request.auth.uid||resource.data.player2Id==request.auth.uid)&&resource.data.status!='Approved');
+allow delete: if okId(resultId)&&(isAdmin()||(active()&&isCreator(resource.data.tournamentId)));
+}
+match /matchMessages/{msgId} {
+allow read: if isIn()&&(isAdmin()||request.auth.uid in resource.data.participants||isCreator(resource.data.tournamentId));
+allow create: if active()&&okId(msgId)
+&&hasKeys(r(),['matchId','tournamentId','senderId','senderName','participants','text','createdAt'])
+&&okId(r().matchId)&&okId(r().tournamentId)
+&&r().senderId==request.auth.uid&&str(r().senderName,1,40)&&str(r().text,1,300)
+&&r().participants is list&&r().participants.size()>=1&&r().participants.size()<=4
+&&request.auth.uid in r().participants&&r().createdAt==request.time
+&&mHas(r().matchId)&&mData(r().matchId).tournamentId==r().tournamentId
+&&(isAdmin()||isCreator(r().tournamentId)||isMatchP(r().matchId));
+allow update: if false;
+allow delete: if okId(msgId)&&(isAdmin()||(active()&&isCreator(resource.data.tournamentId)));
+}
+match /announcements/{id} {
+allow read: if (resource.data.visibility=='public'&&resource.data.isPublished==true&&resource.data.isArchived==false)
+||(isIn()&&(isAdmin()||resource.data.organizerId==request.auth.uid
+||(resource.data.isPublished==true&&request.auth.uid in resource.data.audienceIds)));
+allow create: if active()&&okId(id)
+&&hasKeys(r(),['tournamentId','tournamentName','organizerId','organizerName','title','message','category','attachmentUrl','attachmentName','attachmentType','visibility','audienceIds','isPinned','isPublished','isArchived','scheduledAt','expiresAt','createdAt','updatedAt'])
+&&(isAdmin()||(r().tournamentId!='global'&&isCreator(r().tournamentId)))
+&&r().organizerId==request.auth.uid
+&&str(r().title,1,140)&&str(r().message,1,4000)
+&&okCat(r().category)
+&&r().visibility in ['public','tournament']
+&&r().attachmentType in ['','image','document']
+&&okHttps(r().attachmentUrl)
+&&str(r().attachmentName,0,120)
+&&r().audienceIds is list&&r().audienceIds.size()<=100
+&&r().isPinned is bool&&r().isPublished is bool&&r().isArchived is bool
+&&r().createdAt==request.time&&r().updatedAt==request.time;
+allow update: if okId(id)&&(isAdmin()
+||(active()&&resource.data.organizerId==request.auth.uid&&isCreator(resource.data.tournamentId)
+&&noChg(['organizerId','tournamentId','createdAt'])))
+&&str(r().title,1,140)&&str(r().message,1,4000)
+&&okCat(r().category)
+&&r().visibility in ['public','tournament']
+&&r().updatedAt==request.time;
+allow delete: if okId(id)&&(isAdmin()||(active()&&resource.data.organizerId==request.auth.uid&&isCreator(resource.data.tournamentId)));
+}
+match /announcementReads/{rid} {
+allow read: if isIn()&&(isOwn(resource.data.userId)||isAdmin());
+allow create,update: if isIn()&&okId(rid)
+&&hasKeys(r(),['announcementId','userId','readAt'])
+&&okId(r().announcementId)&&r().userId==request.auth.uid
+&&r().readAt==request.time;
+allow delete: if isIn()&&(isOwn(resource.data.userId)||isAdmin());
+}
+match /notificationPrefs/{uid} {
+allow get: if isOwn(uid)||isAdmin();
+allow create,update: if isOwn(uid)&&hasKeys(r(),['emailAlerts','pushAlerts','updatedAt'])
+&&r().emailAlerts is bool&&r().pushAlerts is bool
+&&r().updatedAt==request.time;
+}
+match /notifications/{notifId} {
+allow get: if okId(notifId)&&(isOwn(resource.data.userId)||isAdmin());
+allow list: if isOwn(resource.data.userId)||isAdmin();
+allow create: if active()&&okId(notifId)
+&&hasKeys(r(),['userId','title','message','link','type','read','createdAt'])
+&&str(r().userId,1,128)&&str(r().title,1,120)
+&&str(r().message,1,500)&&str(r().link,0,200)
+&&r().type in ['info','success','warning','tournament']
+&&r().read==false&&r().createdAt==request.time;
+allow update: if (isOwn(resource.data.userId)||isAdmin())&&okId(notifId)&&only(['read'])&&r().read is bool;
+allow delete: if (isOwn(resource.data.userId)||isAdmin())&&okId(notifId);
+}
+}
+}
