@@ -6,9 +6,9 @@ import type {
   TournamentStatus,
 } from '../types';
 
-export const HERO_STADIUM_IMAGE = '/src/assets/images/dls_arena_hero_stadium_1797913988971.jpg';
-export const TROPHY_BANNER_IMAGE = '/src/assets/images/dls_arena_trophy_banner_1797913989993.jpg';
-export const MATCH_PITCH_IMAGE = '/src/assets/images/dls_arena_match_pitch_1797913989151.jpg';
+export const HERO_STADIUM_IMAGE = `${import.meta.env.BASE_URL}src/assets/images/dls_arena_hero_stadium_1797913988971.jpg`;
+export const TROPHY_BANNER_IMAGE = `${import.meta.env.BASE_URL}src/assets/images/dls_arena_trophy_banner_1797913989993.jpg`;
+export const MATCH_PITCH_IMAGE = `${import.meta.env.BASE_URL}src/assets/images/dls_arena_match_pitch_1797913989151.jpg`;
 
 export const COUNTRIES: string[] = [
   'Uganda',

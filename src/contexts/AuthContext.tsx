@@ -321,7 +321,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               try {
                 new Notification(data.title || 'DLS ARENA', {
                   body: data.message || 'You have a new tournament alert.',
-                  icon: '/pwa-192x192.png',
+                  icon: `${import.meta.env.BASE_URL}pwa-192x192.png`,
                   tag: change.doc.id,
                 });
               } catch {

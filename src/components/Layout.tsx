@@ -72,7 +72,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
       {/* Fixed full-screen DLS 27 background artwork preserved behind the glass UI */}
       <div aria-hidden="true" className="fixed inset-0 z-0 pointer-events-none overflow-hidden bg-[#0c0e1f]">
         <img
-          src="/assets/dls27_bg.jpg"
+          src={`${import.meta.env.BASE_URL}assets/dls27_bg.jpg`}
           alt=""
           className="w-full h-full object-cover object-center opacity-85"
         />
@@ -133,24 +133,24 @@ export default function Layout({ children }: { children: React.ReactNode }) {
                 <Megaphone className="w-4 h-4 text-[#a78bfa]" />
                 <span>Announcements</span>
               </Link>
-              <a
-                href="/#formats"
+              <Link
+                to="/#formats"
                 className="px-3.5 py-2 rounded-xl text-sm font-medium text-slate-300 hover:text-white hover:bg-white/[0.08] transition-all whitespace-nowrap shrink-0"
               >
                 Formats
-              </a>
-              <a
-                href="/#verification"
+              </Link>
+              <Link
+                to="/#verification"
                 className="px-3.5 py-2 rounded-xl text-sm font-medium text-slate-300 hover:text-white hover:bg-white/[0.08] transition-all whitespace-nowrap shrink-0"
               >
                 Fair Play
-              </a>
-              <a
-                href="/#plans"
+              </Link>
+              <Link
+                to="/#plans"
                 className="px-3.5 py-2 rounded-xl text-sm font-medium text-slate-300 hover:text-white hover:bg-white/[0.08] transition-all whitespace-nowrap shrink-0"
               >
                 Plans
-              </a>
+              </Link>
               <Link
                 to="/about"
                 className="px-3.5 py-2 rounded-xl text-sm font-medium text-slate-300 hover:text-white hover:bg-white/[0.08] transition-all whitespace-nowrap shrink-0"
