@@ -219,17 +219,20 @@ export default function LandingPage() {
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 border-b border-white/[0.14] pb-4">
           <div>
             <p className="text-xs font-semibold uppercase tracking-widest text-[#f5c542] mb-1">
-              MTN Mobile Money
+              For Tournament Organizers · MTN Mobile Money
             </p>
             <h2 className="font-display italic text-3xl sm:text-4xl font-extrabold uppercase text-white">
-              Arena Passes
+              Organizer Hosting Passes
             </h2>
+            <p className="text-xs text-slate-300 mt-1">
+              Players always join tournaments free. Hosting plans unlock tournament creation and management.
+            </p>
           </div>
           <Link
             to="/register"
             className="text-sm font-semibold text-[#f5c542] hover:underline whitespace-nowrap"
           >
-            Start Free Week →
+            Host Your First Cup Free →
           </Link>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-5">

@@ -82,10 +82,34 @@ export function handleFirestoreError(
 export function formatFirebaseError(error: unknown, fallback = 'Operation failed.'): string {
   const raw = error instanceof Error ? error.message : String(error ?? '');
   if (raw.includes('auth/configuration-not-found') || raw.includes('CONFIGURATION_NOT_FOUND')) {
-    return 'Email/Password sign-in is not enabled on this project yet. Use Continue with Google, or enable Email/Password under Authentication → Sign-in method in the Firebase Console.';
+    return 'This sign-in provider is not enabled on this Firebase project yet. Enable it under Authentication → Sign-in method in the Firebase Console.';
   }
   if (raw.includes('auth/operation-not-allowed')) {
-    return 'This sign-in method is disabled. Use Continue with Google, or enable Email/Password under Authentication → Sign-in method in the Firebase Console.';
+    return 'This sign-in method is currently disabled in Firebase Authentication. Enable Phone or Email/Password under Authentication → Sign-in method in the Firebase Console.';
+  }
+  if (raw.includes('auth/billing-not-enabled')) {
+    return 'Live SMS sending requires Firebase Blaze billing or configured test phone numbers in the Firebase Console (Authentication → Sign-in method → Phone).';
+  }
+  if (raw.includes('auth/invalid-phone-number') || raw.includes('auth/missing-phone-number')) {
+    return 'Enter a valid Ugandan phone number (e.g. 0772 123 456 or +256772123456).';
+  }
+  if (raw.includes('auth/invalid-verification-code')) {
+    return 'Incorrect 6-digit verification code. Please double-check your SMS and try again.';
+  }
+  if (raw.includes('auth/code-expired') || raw.includes('auth/session-expired')) {
+    return 'That verification code has expired. Tap Resend Code to get a fresh SMS code.';
+  }
+  if (raw.includes('auth/captcha-check-failed') || raw.includes('auth/missing-recaptcha-token')) {
+    return 'Security verification (reCAPTCHA) failed. Refresh the page and make sure this domain is authorized in Firebase Console.';
+  }
+  if (raw.includes('auth/quota-exceeded')) {
+    return 'SMS quota temporarily reached. Please wait a little while before requesting another code.';
+  }
+  if (raw.includes('auth/provider-already-linked')) {
+    return 'A phone number is already linked to this account.';
+  }
+  if (raw.includes('auth/credential-already-in-use') || raw.includes('auth/account-exists-with-different-credential')) {
+    return 'That phone number is already linked to another DLS Arena account. Sign in with that number instead or use a different number.';
   }
   if (raw.includes('auth/popup-closed-by-user')) {
     return 'Google sign-in popup was closed before completing.';

@@ -69,11 +69,9 @@ export default function TournamentDiscoveryPage() {
     }
     setJoiningPrivate(true);
     try {
-      const status = await joinTournament(target, userProfile, code);
+      await joinTournament(target, userProfile, code);
       addToast(
-        status === 'approved'
-          ? `Joined ${target.name}.`
-          : 'Registration submitted for organizer approval.',
+        `Join request sent for ${target.name}. Waiting for organizer approval.`,
         'success'
       );
       setPrivateModalOpen(false);

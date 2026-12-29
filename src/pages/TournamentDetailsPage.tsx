@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { collection, getDocs, limit, query, where } from 'firebase/firestore';
+import { collection, getDocs, limit, onSnapshot, query, where } from 'firebase/firestore';
 import {
   Check,
   ClipboardCheck,
@@ -33,7 +33,8 @@ import {
   getCurrentTournamentStage,
 } from '../utils/tournamentEngine';
 import { formatDate } from '../utils/constants';
-import { hasActiveSubscription, isPrizeLockedStatus } from '../utils/subscription';
+import { isPrizeLockedStatus } from '../utils/subscription';
+import { formatPhoneDisplay } from '../utils/phone';
 import KnockoutBracket from '../components/KnockoutBracket';
 import LeagueStandingsTable from '../components/LeagueStandingsTable';
 import {
@@ -69,6 +70,7 @@ export default function TournamentDetailsPage() {
 
   const [joinCode, setJoinCode] = useState('');
   const [joinModalOpen, setJoinModalOpen] = useState(false);
+  const [sharePhoneOnJoin, setSharePhoneOnJoin] = useState(false);
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [editForm, setEditForm] = useState({
     name: '',
@@ -150,6 +152,23 @@ export default function TournamentDetailsPage() {
     void loadData();
   }, [loadData]);
 
+  // Real-time listener for participant join requests & approvals
+  useEffect(() => {
+    if (!id || !currentUser) return;
+    const unsub = onSnapshot(
+      query(collection(db, 'tournamentParticipants'), where('tournamentId', '==', id), limit(150)),
+      (snap) => {
+        setParticipants(
+          snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TournamentParticipant, 'id'>) }))
+        );
+      },
+      () => {
+        // Ignore transient listener errors; initial loadData handles user toast
+      }
+    );
+    return () => unsub();
+  }, [id, currentUser]);
+
   if (loading) return <Spinner text="Loading tournament details..." />;
   if (!tournament) {
     return (
@@ -175,7 +194,6 @@ export default function TournamentDetailsPage() {
   const approvedParticipants = participants.filter((p) => p.status === 'approved');
   const pendingParticipants = participants.filter((p) => p.status === 'pending');
 
-  const hasPlan = hasActiveSubscription(userProfile);
   const prizeLocked = isPrizeLockedStatus(tournament.prizeStatus);
   const isAdminUser = isAdmin;
 
@@ -192,17 +210,19 @@ export default function TournamentDetailsPage() {
     if (!tournament || !userProfile) return;
     setBusy(true);
     try {
-      const status = await joinTournament(tournament, userProfile, code);
+      await joinTournament(tournament, userProfile, code, {
+        sharePhone: sharePhoneOnJoin && Boolean(userProfile.phoneNumber),
+      });
       addToast(
-        status === 'approved'
-          ? 'Successfully joined tournament.'
-          : 'Registered. Awaiting organizer approval.',
+        'Join request sent! The organizer has been notified and will approve or decline your spot.',
         'success'
       );
       setJoinModalOpen(false);
+      setJoinCode('');
+      setSharePhoneOnJoin(false);
       await loadData();
     } catch (err) {
-      addToast(err instanceof Error ? err.message : 'Failed to join.', 'error');
+      addToast(err instanceof Error ? err.message : 'Failed to send join request.', 'error');
     } finally {
       setBusy(false);
     }
@@ -226,17 +246,24 @@ export default function TournamentDetailsPage() {
     if (!tournament) return;
     await runAction(
       () =>
-        updateTournament(tournament.id, {
-          name: editForm.name.trim(),
-          description: editForm.description.trim(),
-          rules: editForm.rules.trim(),
-          maxParticipants: Number(editForm.maxParticipants),
-          registrationDeadline: editForm.registrationDeadline,
-          startDate: editForm.startDate,
-          endDate: editForm.endDate.trim(),
-          logoUrl: sanitizeImageUrl(editForm.logoUrl),
-        }),
-      'Tournament details updated.'
+        updateTournament(
+          tournament.id,
+          {
+            name: editForm.name.trim(),
+            description: editForm.description.trim(),
+            rules: editForm.rules.trim(),
+            maxParticipants: Number(editForm.maxParticipants),
+            registrationDeadline: editForm.registrationDeadline,
+            startDate: editForm.startDate,
+            endDate: editForm.endDate.trim(),
+            logoUrl: sanitizeImageUrl(editForm.logoUrl),
+          },
+          {
+            notifyParticipants: true,
+            updateSummary: `${editForm.name.trim()} details or schedule have been updated by the organizer.`,
+          }
+        ),
+      'Tournament details updated and participants notified.'
     );
     setEditModalOpen(false);
   }
@@ -322,29 +349,37 @@ export default function TournamentDetailsPage() {
                 Sign Up to Join
               </Link>
             ) : myEntry ? (
-              <span className="text-sm font-semibold text-[#22d3ee]">
-                {myEntry.status === 'approved' ? 'Registered' : 'Pending Approval'}
+              <span
+                className={`text-sm font-semibold ${
+                  myEntry.status === 'approved'
+                    ? 'text-[#22C55E]'
+                    : myEntry.status === 'rejected'
+                    ? 'text-red-400'
+                    : 'text-[#F5B82E]'
+                }`}
+              >
+                {myEntry.status === 'approved'
+                  ? 'Approved Participant'
+                  : myEntry.status === 'rejected'
+                  ? 'Request Declined'
+                  : 'Pending Approval'}
               </span>
             ) : canJoin ? (
-              hasPlan ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() =>
-                    tournament.visibility === 'private' ? setJoinModalOpen(true) : void handleJoin()
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  if (tournament.visibility === 'private' || userProfile?.phoneNumber) {
+                    setSharePhoneOnJoin(Boolean(userProfile?.phoneConsentForOrganizers));
+                    setJoinModalOpen(true);
+                  } else {
+                    void handleJoin();
                   }
-                  className="px-6 py-2.5 rounded-lg btn-glass-primary font-bold text-sm transition-colors disabled:opacity-50"
-                >
-                  {busy ? 'Joining...' : 'Join Tournament'}
-                </button>
-              ) : (
-                <Link
-                  to="/subscription"
-                  className="px-5 py-2.5 rounded-lg bg-[#F5B82E] hover:brightness-110 text-[#050814] font-bold text-sm transition-colors whitespace-nowrap"
-                >
-                  Activate Pass to Join
-                </Link>
-              )
+                }}
+                className="px-6 py-2.5 rounded-lg btn-glass-primary font-bold text-sm transition-colors disabled:opacity-50"
+              >
+                {busy ? 'Sending Request...' : 'Join Tournament'}
+              </button>
             ) : (
               <span className="text-sm text-slate-400">
                 {participantTotal >= tournament.maxParticipants
@@ -680,40 +715,59 @@ export default function TournamentDetailsPage() {
                     <div className="flex items-center gap-3 min-w-0">
                       <Avatar src={p.photoURL} name={p.username} size="sm" />
                       <div className="min-w-0">
-                        <p className="font-semibold text-white text-sm truncate">{p.username}</p>
+                        <Link
+                          to={`/profile/${p.userId}`}
+                          className="font-semibold text-white hover:text-[#22d3ee] text-sm truncate block"
+                        >
+                          {p.username}
+                        </Link>
                         <p className="text-xs text-slate-400">
                           {p.country} · <span className="font-mono">{p.playerId}</span>
+                          {p.phoneConsent && p.contactPhone && (
+                            <>
+                              {' '}
+                              · <span className="font-mono text-[#22d3ee]">{formatPhoneDisplay(p.contactPhone)}</span>
+                            </>
+                          )}
                         </p>
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        disabled={busy}
+                        disabled={busy || p.userId === currentUser?.uid}
                         onClick={() =>
                           void runAction(
-                            () => updateParticipantStatus(tournament, p, 'approved'),
-                            'Participant approved.'
+                            () =>
+                              updateParticipantStatus(tournament, p, 'approved', {
+                                uid: currentUser?.uid,
+                                isAdmin,
+                              }),
+                            `${p.username} approved and notified.`
                           )
                         }
                         aria-label="Approve participant"
-                        className="p-2 rounded-lg bg-[#22d3ee]/15 text-[#22d3ee] hover:bg-[#22d3ee]/25"
+                        className="px-3 py-1.5 rounded-lg bg-[#22C55E]/15 text-[#22C55E] hover:bg-[#22C55E]/25 inline-flex items-center gap-1 text-xs font-semibold disabled:opacity-40"
                       >
-                        <Check className="w-4 h-4" />
+                        <Check className="w-3.5 h-3.5" /> Accept
                       </button>
                       <button
                         type="button"
                         disabled={busy}
                         onClick={() =>
                           void runAction(
-                            () => updateParticipantStatus(tournament, p, 'rejected'),
-                            'Participant rejected.'
+                            () =>
+                              updateParticipantStatus(tournament, p, 'rejected', {
+                                uid: currentUser?.uid,
+                                isAdmin,
+                              }),
+                            `${p.username} declined and notified.`
                           )
                         }
                         aria-label="Reject participant"
-                        className="p-2 rounded-lg bg-red-500/15 text-red-300 hover:bg-red-500/25"
+                        className="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-300 hover:bg-red-500/25 inline-flex items-center gap-1 text-xs font-semibold disabled:opacity-40"
                       >
-                        <X className="w-4 h-4" />
+                        <X className="w-3.5 h-3.5" /> Reject
                       </button>
                     </div>
                   </div>
@@ -763,7 +817,11 @@ export default function TournamentDetailsPage() {
                                 disabled={busy}
                                 onClick={() =>
                                   void runAction(
-                                    () => updateParticipantStatus(tournament, p, 'removed'),
+                                    () =>
+                                      updateParticipantStatus(tournament, p, 'removed', {
+                                        uid: currentUser?.uid,
+                                        isAdmin,
+                                      }),
                                     'Participant removed.'
                                   )
                                 }
@@ -917,7 +975,11 @@ export default function TournamentDetailsPage() {
       <Modal
         open={joinModalOpen}
         onClose={() => setJoinModalOpen(false)}
-        title="Enter Invitation Code"
+        title={
+          tournament.visibility === 'private'
+            ? 'Join Private Tournament'
+            : 'Submit Tournament Join Request'
+        }
       >
         <form
           onSubmit={(e) => {
@@ -926,21 +988,47 @@ export default function TournamentDetailsPage() {
           }}
           className="space-y-4"
         >
-          <input
-            required
-            type="text"
-            maxLength={12}
-            value={joinCode}
-            onChange={(e) => setJoinCode(e.target.value)}
-            placeholder="8-character code"
-            className="w-full rounded-lg bg-white/[0.08] backdrop-blur-[12px] border border-white/[0.14] px-4 py-3 text-center font-mono uppercase text-white focus:border-[#22d3ee] focus:outline-none"
-          />
+          <p className="text-xs text-slate-300 leading-relaxed">
+            Joining is free for players — no organizer free week or pass required. Your request will be sent to{' '}
+            <span className="font-semibold text-white">{tournament.creatorName}</span> for approval.
+          </p>
+          {tournament.visibility === 'private' && (
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">Private Invitation Code *</label>
+              <input
+                required
+                type="text"
+                maxLength={12}
+                value={joinCode}
+                onChange={(e) => setJoinCode(e.target.value)}
+                placeholder="8-character code"
+                className="w-full rounded-lg bg-white/[0.08] backdrop-blur-[12px] border border-white/[0.14] px-4 py-3 text-center font-mono uppercase text-white focus:border-[#22d3ee] focus:outline-none"
+              />
+            </div>
+          )}
+          {userProfile?.phoneNumber && (
+            <label className="flex items-start gap-2.5 rounded-lg border border-white/[0.14] bg-white/[0.04] p-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={sharePhoneOnJoin}
+                onChange={(e) => setSharePhoneOnJoin(e.target.checked)}
+                className="mt-0.5 accent-[#22d3ee]"
+              />
+              <span className="text-xs text-slate-300 leading-relaxed">
+                Share my registered phone number (
+                <span className="font-mono text-[#22d3ee]">
+                  {formatPhoneDisplay(userProfile.phoneNumber)}
+                </span>
+                ) with this tournament organizer so they can coordinate fixtures.
+              </span>
+            </label>
+          )}
           <button
             disabled={busy}
             type="submit"
             className="w-full py-2.5 rounded-lg btn-glass-primary font-bold text-sm"
           >
-            {busy ? 'Verifying...' : 'Confirm & Join'}
+            {busy ? 'Sending Request...' : 'Send Join Request'}
           </button>
         </form>
       </Modal>

@@ -1,13 +1,17 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
   GoogleAuthProvider,
+  linkWithPhoneNumber,
   onAuthStateChanged,
+  RecaptchaVerifier,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
+  signInWithPhoneNumber,
   signInWithPopup,
   signOut,
+  type ConfirmationResult,
   type User,
   type UserCredential,
 } from 'firebase/auth';
@@ -20,13 +24,16 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import type {
   AdminInvitation,
   CanonicalRole,
+  NotificationItem,
   OrganizerRecord,
+  OrganizerTrialRecord,
   SuperAdminRecord,
   UserProfile,
 } from '../types';
@@ -38,6 +45,7 @@ import {
   isSuperAdminSubject,
   type RbacSubject,
 } from '../utils/rbac';
+import { hasActiveOrganizerAccess as checkOrganizerAccess } from '../utils/subscription';
 import {
   fetchServerTrialStatus,
   notifyServerLogout,
@@ -53,6 +61,20 @@ interface RegisterPayload {
   country: string;
 }
 
+interface PhoneProfileSetup {
+  username?: string;
+  fullName?: string;
+  country?: string;
+}
+
+export interface LiveNotificationAlert {
+  id: string;
+  title: string;
+  message: string;
+  link: string;
+  type: NotificationItem['type'];
+}
+
 interface AuthContextValue {
   currentUser: User | null;
   userProfile: UserProfile | null;
@@ -66,14 +88,23 @@ interface AuthContextValue {
   rbacSubject: RbacSubject | null;
   superAdminRecord: SuperAdminRecord | null;
   organizerRecord: OrganizerRecord | null;
+  organizerTrial: OrganizerTrialRecord | null;
+  hasActiveOrganizerAccess: boolean;
   pendingSuperAdminInvite: AdminInvitation | null;
   pendingOrganizerInvite: AdminInvitation | null;
   unreadCount: number;
   serverTrialStatus: ServerTrialStatus | null;
+  latestNotificationAlert: LiveNotificationAlert | null;
+  dismissNotificationAlert: () => void;
   loading: boolean;
   register: (data: RegisterPayload) => Promise<User>;
   login: (email: string, password: string) => Promise<UserCredential>;
   loginWithGoogle: () => Promise<UserCredential>;
+  sendPhoneOtp: (phoneE164: string, recaptchaContainerId: string) => Promise<void>;
+  verifyPhoneOtp: (code: string, profileSetup?: PhoneProfileSetup) => Promise<UserCredential>;
+  linkUgandanPhone: (phoneE164: string, recaptchaContainerId: string) => Promise<void>;
+  confirmLinkUgandanPhone: (code: string) => Promise<UserCredential>;
+  resetPhoneAuth: () => void;
   logout: () => Promise<void>;
   resetPassword: (email: string) => Promise<void>;
   refreshTrialStatus: () => Promise<ServerTrialStatus | null>;
@@ -87,27 +118,79 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [superAdminRecord, setSuperAdminRecord] = useState<SuperAdminRecord | null>(null);
   const [organizerRecord, setOrganizerRecord] = useState<OrganizerRecord | null>(null);
+  const [organizerTrial, setOrganizerTrial] = useState<OrganizerTrialRecord | null>(null);
   const [pendingSuperAdminInvite, setPendingSuperAdminInvite] = useState<AdminInvitation | null>(null);
   const [pendingOrganizerInvite, setPendingOrganizerInvite] = useState<AdminInvitation | null>(null);
   const [unreadCount, setUnreadCount] = useState(0);
   const [serverTrialStatus, setServerTrialStatus] = useState<ServerTrialStatus | null>(null);
+  const [latestNotificationAlert, setLatestNotificationAlert] =
+    useState<LiveNotificationAlert | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const refreshTrialStatus = async (): Promise<ServerTrialStatus | null> => {
+  const recaptchaRef = useRef<RecaptchaVerifier | null>(null);
+  const confirmationRef = useRef<ConfirmationResult | null>(null);
+  const linkConfirmationRef = useRef<ConfirmationResult | null>(null);
+
+  const dismissNotificationAlert = useCallback(() => {
+    setLatestNotificationAlert(null);
+  }, []);
+
+  const resetPhoneAuth = useCallback(() => {
+    confirmationRef.current = null;
+    linkConfirmationRef.current = null;
+    if (recaptchaRef.current) {
+      try {
+        recaptchaRef.current.clear();
+      } catch {
+        // Ignore stale verifier cleanup errors
+      }
+      recaptchaRef.current = null;
+    }
+  }, []);
+
+  const getOrCreateRecaptcha = useCallback(
+    (containerId: string): RecaptchaVerifier => {
+      if (recaptchaRef.current) {
+        try {
+          recaptchaRef.current.clear();
+        } catch {
+          // ignore
+        }
+        recaptchaRef.current = null;
+      }
+      const el = document.getElementById(containerId);
+      if (!el) {
+        throw new Error('Verification widget container is not ready. Please try again.');
+      }
+      el.innerHTML = '';
+      const verifier = new RecaptchaVerifier(auth, containerId, {
+        size: 'invisible',
+      });
+      recaptchaRef.current = verifier;
+      return verifier;
+    },
+    []
+  );
+
+  const refreshTrialStatus = useCallback(async (): Promise<ServerTrialStatus | null> => {
     const status = await fetchServerTrialStatus();
     setServerTrialStatus(status);
     return status;
-  };
+  }, []);
 
   useEffect(() => {
     void registerDeviceAttestation();
-  }, []);
+    return () => {
+      resetPhoneAuth();
+    };
+  }, [resetPhoneAuth]);
 
   useEffect(() => {
     let unsubProfile: (() => void) | null = null;
     let unsubNotifs: (() => void) | null = null;
     let unsubSuperAdmin: (() => void) | null = null;
     let unsubOrganizer: (() => void) | null = null;
+    let unsubOrganizerTrial: (() => void) | null = null;
     let unsubInvites: (() => void) | null = null;
     let unsubPrefs: (() => void) | null = null;
 
@@ -127,6 +210,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (unsubOrganizer) {
         unsubOrganizer();
         unsubOrganizer = null;
+      }
+      if (unsubOrganizerTrial) {
+        unsubOrganizerTrial();
+        unsubOrganizerTrial = null;
       }
       if (unsubInvites) {
         unsubInvites();
@@ -166,7 +253,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 try {
                   const fresh = await getDoc(doc(db, 'users', user.uid));
                   if (fresh.exists()) return;
-                  const fallbackName = (user.displayName || user.email?.split('@')[0] || 'Player')
+                  const phoneTail = user.phoneNumber ? user.phoneNumber.slice(-4) : '';
+                  const fallbackName = (
+                    user.displayName ||
+                    user.email?.split('@')[0] ||
+                    (phoneTail ? `Player ${phoneTail}` : 'Player')
+                  )
                     .trim()
                     .slice(0, 40);
                   const playerId = generatePlayerId('Uganda');
@@ -190,6 +282,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                     subscriptionPlan: 'none' as const,
                     subscriptionStatus: 'none' as const,
                     freeTrialUsed: false,
+                    phoneNumber: user.phoneNumber || '',
+                    phoneConsentForOrganizers: false,
+                    authProviders: user.providerData.map((p) => p.providerId).filter(Boolean),
                     createdAt: serverTimestamp(),
                     updatedAt: serverTimestamp(),
                   };
@@ -251,6 +346,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           () => setOrganizerRecord(null)
         );
 
+        // Realtime immutable Organizer Free-Week trial listener
+        unsubOrganizerTrial = onSnapshot(
+          doc(db, 'organizerTrials', user.uid),
+          (snap) => {
+            if (snap.exists()) {
+              setOrganizerTrial({ ...(snap.data() as OrganizerTrialRecord), uid: snap.id });
+            } else {
+              setOrganizerTrial(null);
+            }
+          },
+          () => setOrganizerTrial(null)
+        );
+
         // Pending invitations addressed to this verified email
         if (user.email) {
           const emailLower = user.email.trim().toLowerCase();
@@ -309,23 +417,33 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             snap.docChanges().forEach((change) => {
               if (change.type !== 'added' || seenNotifIds.has(change.doc.id)) return;
               seenNotifIds.add(change.doc.id);
+              const data = change.doc.data() as Partial<NotificationItem>;
+
+              // Always show an instant in-app alert banner (never depends on browser push permission)
+              setLatestNotificationAlert({
+                id: change.doc.id,
+                title: data.title || 'DLS ARENA Alert',
+                message: data.message || 'You have a new tournament notification.',
+                link: data.link || '/notifications',
+                type: data.type || 'info',
+              });
+
+              // Optional browser push notification if the user explicitly enabled it
               if (
-                !pushAlertsEnabled ||
-                typeof window === 'undefined' ||
-                !('Notification' in window) ||
-                Notification.permission !== 'granted'
+                pushAlertsEnabled &&
+                typeof window !== 'undefined' &&
+                'Notification' in window &&
+                Notification.permission === 'granted'
               ) {
-                return;
-              }
-              const data = change.doc.data() as { title?: string; message?: string };
-              try {
-                new Notification(data.title || 'DLS ARENA', {
-                  body: data.message || 'You have a new tournament alert.',
-                  icon: `${import.meta.env.BASE_URL}pwa-192x192.png`,
-                  tag: change.doc.id,
-                });
-              } catch {
-                // Ignore browsers that restrict direct Notification constructor
+                try {
+                  new Notification(data.title || 'DLS ARENA', {
+                    body: data.message || 'You have a new tournament alert.',
+                    icon: '/pwa-192x192.png',
+                    tag: change.doc.id,
+                  });
+                } catch {
+                  // Ignore browsers that restrict direct Notification constructor
+                }
               }
             });
           },
@@ -337,10 +455,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setUserProfile(null);
         setSuperAdminRecord(null);
         setOrganizerRecord(null);
+        setOrganizerTrial(null);
         setPendingSuperAdminInvite(null);
         setPendingOrganizerInvite(null);
         setUnreadCount(0);
         setServerTrialStatus(null);
+        setLatestNotificationAlert(null);
         setLoading(false);
       }
     });
@@ -382,6 +502,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       subscriptionPlan: 'none' as const,
       subscriptionStatus: 'none' as const,
       freeTrialUsed: false,
+      phoneNumber: '',
+      phoneConsentForOrganizers: false,
+      authProviders: ['password'],
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -426,9 +549,123 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return signInWithPopup(auth, provider);
   }
 
+  async function sendPhoneOtp(phoneE164: string, recaptchaContainerId: string): Promise<void> {
+    const verifier = getOrCreateRecaptcha(recaptchaContainerId);
+    const confirmation = await signInWithPhoneNumber(auth, phoneE164, verifier);
+    confirmationRef.current = confirmation;
+  }
+
+  async function verifyPhoneOtp(
+    code: string,
+    profileSetup?: PhoneProfileSetup
+  ): Promise<UserCredential> {
+    if (!confirmationRef.current) {
+      throw new Error('Request an SMS verification code first.');
+    }
+    const cred = await confirmationRef.current.confirm(code.trim());
+    confirmationRef.current = null;
+    resetPhoneAuth();
+
+    // Ensure profile exists for brand-new phone accounts without overriding existing role/history
+    const userRef = doc(db, 'users', cred.user.uid);
+    const snap = await getDoc(userRef);
+    const phoneNum = cred.user.phoneNumber || '';
+    if (!snap.exists()) {
+      const country = profileSetup?.country || 'Uganda';
+      const fallbackTag = phoneNum.slice(-4) || 'UG';
+      const username = (profileSetup?.username?.trim() || `Player ${fallbackTag}`).slice(0, 40);
+      const fullName = (profileSetup?.fullName?.trim() || username).slice(0, 80);
+      const playerId = generatePlayerId(country);
+      await setDoc(userRef, {
+        uid: cred.user.uid,
+        email: (cred.user.email || '').slice(0, 120),
+        username,
+        fullName,
+        photoURL: '',
+        country,
+        playerId,
+        role: 'player',
+        suspended: false,
+        tournamentsPlayed: 0,
+        tournamentsWon: 0,
+        matchesPlayed: 0,
+        wins: 0,
+        losses: 0,
+        draws: 0,
+        totalPoints: 0,
+        subscriptionPlan: 'none',
+        subscriptionStatus: 'none',
+        freeTrialUsed: false,
+        phoneNumber: phoneNum,
+        phoneConsentForOrganizers: false,
+        authProviders: cred.user.providerData.map((p) => p.providerId).filter(Boolean),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await setDoc(
+        doc(db, 'leaderboard', cred.user.uid),
+        {
+          userId: cred.user.uid,
+          username,
+          photoURL: '',
+          country,
+          playerId,
+          matchesPlayed: 0,
+          tournamentsPlayed: 0,
+          tournamentsWon: 0,
+          wins: 0,
+          losses: 0,
+          draws: 0,
+          totalPoints: 0,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    } else if (phoneNum && !snap.data()?.phoneNumber) {
+      await updateDoc(userRef, {
+        phoneNumber: phoneNum,
+        authProviders: cred.user.providerData.map((p) => p.providerId).filter(Boolean),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+
+    return cred;
+  }
+
+  async function linkUgandanPhone(phoneE164: string, recaptchaContainerId: string): Promise<void> {
+    if (!auth.currentUser) {
+      throw new Error('Sign in before linking a phone number to your account.');
+    }
+    const verifier = getOrCreateRecaptcha(recaptchaContainerId);
+    const confirmation = await linkWithPhoneNumber(auth.currentUser, phoneE164, verifier);
+    linkConfirmationRef.current = confirmation;
+  }
+
+  async function confirmLinkUgandanPhone(code: string): Promise<UserCredential> {
+    if (!linkConfirmationRef.current) {
+      throw new Error('Request an SMS verification code first.');
+    }
+    const cred = await linkConfirmationRef.current.confirm(code.trim());
+    linkConfirmationRef.current = null;
+    resetPhoneAuth();
+
+    const phoneNum = cred.user.phoneNumber || '';
+    if (phoneNum) {
+      await updateDoc(doc(db, 'users', cred.user.uid), {
+        phoneNumber: phoneNum,
+        authProviders: cred.user.providerData.map((p) => p.providerId).filter(Boolean),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return cred;
+  }
+
   async function logout() {
+    resetPhoneAuth();
     await notifyServerLogout();
     setServerTrialStatus(null);
+    setOrganizerTrial(null);
+    setLatestNotificationAlert(null);
     return signOut(auth);
   }
 
@@ -457,6 +694,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const isSuperAdmin = isSuperAdminSubject(rbacSubject);
   const isSuspendedOrganizer = isOrganizerSuspended(organizerRecord);
   const isOrganizer = isActiveOrganizerSubject(rbacSubject);
+  const hasActiveOrganizerAccess = checkOrganizerAccess(
+    userProfile,
+    organizerTrial,
+    serverTrialStatus
+  );
   const canonicalRole: CanonicalRole = isSuperAdmin
     ? 'super_admin'
     : isOrganizer
@@ -477,14 +719,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         rbacSubject,
         superAdminRecord,
         organizerRecord,
+        organizerTrial,
+        hasActiveOrganizerAccess,
         pendingSuperAdminInvite,
         pendingOrganizerInvite,
         unreadCount,
         serverTrialStatus,
+        latestNotificationAlert,
+        dismissNotificationAlert,
         loading,
         register,
         login,
         loginWithGoogle,
+        sendPhoneOtp,
+        verifyPhoneOtp,
+        linkUgandanPhone,
+        confirmLinkUgandanPhone,
+        resetPhoneAuth,
         logout,
         resetPassword,
         refreshTrialStatus,

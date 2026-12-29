@@ -8,7 +8,6 @@ import { COUNTRIES, TOURNAMENT_FORMATS } from '../utils/constants';
 import {
   calculatePrizeBreakdown,
   formatUgxExact,
-  hasActiveSubscription,
   MAX_PRIZE_POOL_UGX,
   MIN_PRIZE_POOL_UGX,
 } from '../utils/subscription';
@@ -22,7 +21,14 @@ import KnockoutBracket from '../components/KnockoutBracket';
 import { ChampionshipTrophy, sanitizeImageUrl } from '../components/ChampionshipVisuals';
 
 export default function CreateTournamentPage() {
-  const { userProfile, isOrganizer, isSuperAdmin, isSuspendedOrganizer, organizerRecord } = useAuth();
+  const {
+    userProfile,
+    isOrganizer,
+    isSuperAdmin,
+    isSuspendedOrganizer,
+    organizerRecord,
+    hasActiveOrganizerAccess,
+  } = useAuth();
   const { addToast } = useToast();
   const navigate = useNavigate();
   const [applyNote, setApplyNote] = useState('');
@@ -69,7 +75,7 @@ export default function CreateTournamentPage() {
   const [submitting, setSubmitting] = useState(false);
   const [showBracketPreview, setShowBracketPreview] = useState(true);
 
-  const hasPlan = hasActiveSubscription(userProfile);
+  const hasPlan = hasActiveOrganizerAccess;
   const breakdown = form.hasPrizePool
     ? calculatePrizeBreakdown(form.prizePoolUgx, form.prizeSplit)
     : [];

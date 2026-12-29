@@ -164,9 +164,22 @@ allow create: if isOwn(userId)&&okId(userId)
 &&r().get('subscriptionStatus','none')=='none'
 &&r().get('freeTrialUsed',false)==false;
 allow update: if (isAdmin()&&noChg(['playerId'])&&(resource.data.email.lower()!='projectict81@gmail.com'||r().suspended==false))
-||(isOwn(userId)&&okId(userId)&&noChg(['role','suspended','playerId','email','tournamentsPlayed','tournamentsWon','wins','losses','draws','matchesPlayed','totalPoints','lastUpdatedTournamentId','subscriptionPlan','subscriptionStatus','subscriptionExpiresAt','freeTrialUsed']))
+||(isOwn(userId)&&okId(userId)&&noChg(['role','suspended','playerId','email','tournamentsPlayed','tournamentsWon','wins','losses','draws','matchesPlayed','totalPoints','lastUpdatedTournamentId','subscriptionPlan','subscriptionStatus','subscriptionExpiresAt','freeTrialUsed'])&&str(r().get('phoneNumber',''),0,24)&&r().get('phoneConsentForOrganizers',false) is bool)
 ||(active()&&okId(userId)&&only(['tournamentsPlayed','tournamentsWon','wins','losses','draws','matchesPlayed','totalPoints','lastUpdatedTournamentId','updatedAt'])&&isCreator(r().lastUpdatedTournamentId));
 allow delete: if isAdmin()&&okId(userId)&&resource.data.email.lower()!='projectict81@gmail.com';
+}
+match /organizerTrials/{uid} {
+allow read: if okId(uid)&&(isOwn(uid)||isAdmin());
+allow create: if active()&&isOwn(uid)&&okId(uid)
+&&hasKeys(r(),['uid','status','trialDays','activatedAt','expiresAt','deviceId','source','createdAt'])
+&&r().uid==uid&&r().status=='active'&&r().trialDays==7
+&&r().source=='organizer_free_week'
+&&r().activatedAt==request.time&&r().createdAt==request.time
+&&r().expiresAt is timestamp
+&&r().expiresAt>=request.time+duration.value(167,'h')
+&&r().expiresAt<=request.time+duration.value(169,'h')
+&&str(r().deviceId,1,80);
+allow update,delete: if false;
 }
 match /deviceRegistrations/{deviceId} {
 allow read: if okId(deviceId)&&isAdmin();
@@ -294,10 +307,12 @@ allow delete: if okId(tournamentId)&&(isAdmin()||(active()&&!isOrgSuspended()
 }
 match /tournamentParticipants/{docId} {
 allow read: if isIn();
-allow create: if active()&&okId(docId)&&r().userId==request.auth.uid&&r().status in ['pending','approved'];
+allow create: if active()&&okId(docId)&&r().userId==request.auth.uid&&r().status=='pending'
+&&r().get('phoneConsent',false) is bool&&str(r().get('contactPhone',''),0,24);
 allow update: if isAdmin()
-||(active()&&okId(docId)&&isCreator(resource.data.tournamentId))
-||(active()&&okId(docId)&&resource.data.userId==request.auth.uid&&noChg(['status','groupName','tournamentId','userId','eligibilityStatus','disqualifiedReason']));
+||(active()&&okId(docId)&&isCreator(resource.data.tournamentId)
+&&(resource.data.userId!=request.auth.uid||r().status==resource.data.status||r().status=='rejected'))
+||(active()&&okId(docId)&&resource.data.userId==request.auth.uid&&noChg(['status','groupName','tournamentId','userId','eligibilityStatus','disqualifiedReason','reviewedBy','reviewedAt']));
 allow delete: if okId(docId)&&(isAdmin()||(active()&&isCreator(resource.data.tournamentId))||isOwn(resource.data.userId));
 }
 match /matches/{matchId} {
@@ -430,7 +445,8 @@ match /notifications/{notifId} {
 allow get: if okId(notifId)&&(isOwn(resource.data.userId)||isAdmin());
 allow list: if isOwn(resource.data.userId)||isAdmin();
 allow create: if active()&&okId(notifId)
-&&hasKeys(r(),['userId','title','message','link','type','read','createdAt'])
+&&r().keys().hasAll(['userId','title','message','link','type','read','createdAt'])
+&&r().keys().hasOnly(['userId','title','message','link','type','read','createdAt','tournamentId','category'])
 &&str(r().userId,1,128)&&str(r().title,1,120)
 &&str(r().message,1,500)&&str(r().link,0,200)
 &&r().type in ['info','success','warning','tournament']

@@ -11,6 +11,7 @@ export interface ServerTrialStatus {
     | 'verification_required'
     | 'pending_review';
   eligible: boolean;
+  trialActivatedAt?: string | null;
   expiresAt: string | null;
   trialTicket: string | null;
   deviceId: string | null;
@@ -118,6 +119,7 @@ export async function fetchServerTrialStatus(): Promise<ServerTrialStatus | null
 
 export async function claimServerFreeTrial(): Promise<{
   ok: boolean;
+  trialActivatedAt?: string;
   expiresAt?: string;
   trialTicket?: string;
   deviceId?: string;
@@ -134,6 +136,7 @@ export async function claimServerFreeTrial(): Promise<{
   });
   const data = (await resp.json().catch(() => ({}))) as {
     ok?: boolean;
+    trialActivatedAt?: string;
     expiresAt?: string;
     trialTicket?: string;
     deviceId?: string;
@@ -149,6 +152,7 @@ export async function claimServerFreeTrial(): Promise<{
   }
   return {
     ok: true,
+    trialActivatedAt: data.trialActivatedAt,
     expiresAt: data.expiresAt,
     trialTicket: data.trialTicket,
     deviceId: data.deviceId,

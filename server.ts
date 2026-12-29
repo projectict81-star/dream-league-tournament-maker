@@ -872,6 +872,7 @@ app.get('/api/trial/status', requireAuth, async (req, res) => {
       return {
         status: isActive ? ('active' as const) : ('expired' as const),
         eligible: false,
+        trialActivatedAt: rec.trialActivatedAt,
         expiresAt: rec.trialExpiresAt,
         trialTicket: isActive
           ? signTrialTicket({
@@ -894,6 +895,7 @@ app.get('/api/trial/status', requireAuth, async (req, res) => {
         return {
           status: 'used_on_device' as const,
           eligible: false,
+          trialActivatedAt: rec.trialActivatedAt,
           expiresAt: null,
           trialTicket: null,
           deviceId: rec.deviceId,
@@ -907,6 +909,7 @@ app.get('/api/trial/status', requireAuth, async (req, res) => {
       return {
         status: 'pending_review' as const,
         eligible: false,
+        trialActivatedAt: null,
         expiresAt: null,
         trialTicket: null,
         deviceId: matchedDeviceId,
@@ -918,6 +921,7 @@ app.get('/api/trial/status', requireAuth, async (req, res) => {
       return {
         status: 'verification_required' as const,
         eligible: false,
+        trialActivatedAt: null,
         expiresAt: null,
         trialTicket: null,
         deviceId: null,
@@ -928,6 +932,7 @@ app.get('/api/trial/status', requireAuth, async (req, res) => {
     return {
       status: 'eligible' as const,
       eligible: true,
+      trialActivatedAt: null,
       expiresAt: null,
       trialTicket: null,
       deviceId: matchedDeviceId,

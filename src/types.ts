@@ -228,8 +228,22 @@ export interface UserProfile {
   subscriptionStatus?: SubscriptionStatus;
   subscriptionExpiresAt?: TimestampLike;
   freeTrialUsed?: boolean;
+  phoneNumber?: string;
+  phoneConsentForOrganizers?: boolean;
+  authProviders?: string[];
   createdAt?: TimestampLike;
   updatedAt?: TimestampLike;
+}
+
+export interface OrganizerTrialRecord {
+  uid: string;
+  status: 'active' | 'expired';
+  trialDays: 7;
+  activatedAt?: TimestampLike;
+  expiresAt?: TimestampLike;
+  deviceId?: string;
+  source: 'organizer_free_week';
+  createdAt?: TimestampLike;
 }
 
 export interface SubscriptionPayment {
@@ -386,7 +400,12 @@ export interface TournamentParticipant {
   eligibilityStatus?: 'active' | 'suspended' | 'disqualified';
   disqualifiedReason?: string;
   groupName: string | null;
+  contactPhone?: string;
+  phoneConsent?: boolean;
+  reviewedBy?: string | null;
+  reviewedAt?: TimestampLike;
   joinedAt?: TimestampLike;
+  updatedAt?: TimestampLike;
 }
 
 export interface Match {
@@ -578,6 +597,9 @@ export interface NotificationItem {
   link: string;
   type: 'info' | 'success' | 'warning' | 'tournament';
   read: boolean;
+  senderId?: string;
+  tournamentId?: string;
+  category?: string;
   createdAt?: TimestampLike;
 }
 

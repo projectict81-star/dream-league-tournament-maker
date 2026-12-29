@@ -8,6 +8,7 @@ import {
   increment,
   limit,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -65,24 +66,31 @@ export async function createNotification({
   message,
   link = '/notifications',
   type = 'info',
+  tournamentId,
+  category,
 }: {
   userId: string;
   title: string;
   message: string;
   link?: string;
   type?: 'info' | 'success' | 'warning' | 'tournament';
+  tournamentId?: string;
+  category?: string;
 }): Promise<void> {
   if (!userId) return;
   try {
-    await addDoc(collection(db, 'notifications'), {
+    const payload: Record<string, unknown> = {
       userId,
       title: title.slice(0, 120),
       message: message.slice(0, 500),
-      link,
+      link: link.slice(0, 200),
       type,
       read: false,
       createdAt: serverTimestamp(),
-    });
+    };
+    if (tournamentId) payload.tournamentId = tournamentId;
+    if (category) payload.category = category;
+    await addDoc(collection(db, 'notifications'), payload);
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, 'notifications');
   }
@@ -95,6 +103,8 @@ export async function notifyMany(
     message: string;
     link?: string;
     type?: 'info' | 'success' | 'warning' | 'tournament';
+    tournamentId?: string;
+    category?: string;
   }
 ): Promise<void> {
   const uniqueIds = Array.from(new Set(userIds.filter((id): id is string => Boolean(id))));
@@ -133,7 +143,13 @@ export async function markAllNotificationsRead(userId: string): Promise<void> {
 // -------------------- USER PROFILES --------------------
 export async function updateUserProfile(
   uid: string,
-  updates: { username: string; fullName: string; country: string; photoURL?: string }
+  updates: {
+    username: string;
+    fullName: string;
+    country: string;
+    photoURL?: string;
+    phoneConsentForOrganizers?: boolean;
+  }
 ): Promise<void> {
   const clean: Record<string, unknown> = {
     username: updates.username.trim().slice(0, 40),
@@ -143,6 +159,9 @@ export async function updateUserProfile(
   };
   if (updates.photoURL !== undefined) {
     clean.photoURL = updates.photoURL;
+  }
+  if (updates.phoneConsentForOrganizers !== undefined) {
+    clean.phoneConsentForOrganizers = Boolean(updates.phoneConsentForOrganizers);
   }
 
   try {
@@ -301,7 +320,8 @@ export async function createTournament(
 
 export async function updateTournament(
   tournamentId: string,
-  updates: Partial<Omit<Tournament, 'id'>>
+  updates: Partial<Omit<Tournament, 'id'>>,
+  options?: { notifyParticipants?: boolean; updateSummary?: string }
 ): Promise<void> {
   try {
     await updateDoc(doc(db, 'tournaments', tournamentId), {
@@ -310,6 +330,33 @@ export async function updateTournament(
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `tournaments/${tournamentId}`);
+  }
+
+  if (options?.notifyParticipants) {
+    try {
+      const partSnap = await getDocs(
+        query(
+          collection(db, 'tournamentParticipants'),
+          where('tournamentId', '==', tournamentId),
+          limit(100)
+        )
+      );
+      const recipients = partSnap.docs
+        .map((d) => d.data() as TournamentParticipant)
+        .filter((p) => p.status === 'approved' || p.status === 'pending')
+        .map((p) => p.userId);
+      const summary =
+        options.updateSummary ||
+        `Tournament details for ${updates.name || 'your tournament'} have been updated by the organizer.`;
+      await notifyMany(recipients, () => ({
+        title: 'Tournament Updated',
+        message: summary,
+        link: `/tournaments/${tournamentId}`,
+        type: 'tournament',
+      }));
+    } catch {
+      // Non-fatal: tournament update itself already succeeded
+    }
   }
 }
 
@@ -327,8 +374,17 @@ export async function getTournamentById(tournamentId: string): Promise<Tournamen
 export async function joinTournament(
   tournament: Tournament,
   userProfile: UserProfile,
-  enteredCode = ''
-): Promise<'approved' | 'pending'> {
+  enteredCode = '',
+  options?: { sharePhone?: boolean }
+): Promise<'pending'> {
+  if (userProfile.suspended) {
+    throw new Error('Your account is currently suspended from joining tournaments.');
+  }
+
+  if (tournament.isSuspended) {
+    throw new Error('This tournament is temporarily suspended.');
+  }
+
   if (tournament.status !== 'Registration Open') {
     throw new Error('Registration is not open for this tournament.');
   }
@@ -348,121 +404,226 @@ export async function joinTournament(
 
   const docId = `${tournament.id}_${userProfile.uid}`;
   const partRef = doc(db, 'tournamentParticipants', docId);
-  const existing = await getDoc(partRef);
-  if (existing.exists()) {
-    throw new Error('You have already registered for this tournament.');
-  }
+  const tRef = doc(db, 'tournaments', tournament.id);
+  const sharePhone = Boolean(options?.sharePhone && userProfile.phoneNumber);
 
-  const currentSnap = await getDocs(
-    query(
-      collection(db, 'tournamentParticipants'),
-      where('tournamentId', '==', tournament.id),
-      where('status', '==', 'approved'),
-      limit(100)
-    )
-  );
-  if (currentSnap.size >= tournament.maxParticipants) {
-    throw new Error('This tournament has reached full capacity.');
-  }
-
-  const initialStatus: 'approved' | 'pending' = tournament.requireApproval ? 'pending' : 'approved';
+  // IMPORTANT: Players NEVER need an organizer free week or subscription to join a tournament.
+  // Always create a PENDING APPROVAL request atomically inside a Firestore transaction.
+  let liveTournamentName = tournament.name;
+  let organizerIds: string[] = [
+    tournament.creatorId,
+    tournament.ownerOrganizerId || '',
+    ...(tournament.assignedManagers || []),
+  ].filter(Boolean);
 
   try {
-    await setDoc(partRef, {
-      tournamentId: tournament.id,
-      tournamentName: tournament.name,
-      userId: userProfile.uid,
-      username: userProfile.username,
-      photoURL: userProfile.photoURL || '',
-      country: userProfile.country,
-      playerId: userProfile.playerId,
-      status: initialStatus,
-      groupName: null,
-      joinedAt: serverTimestamp(),
-    });
+    await runTransaction(db, async (tx) => {
+      const [tSnap, existingSnap] = await Promise.all([tx.get(tRef), tx.get(partRef)]);
+      if (!tSnap.exists()) {
+        throw new Error('Tournament no longer exists.');
+      }
+      const liveT = tSnap.data() as Tournament;
+      liveTournamentName = liveT.name || tournament.name;
+      organizerIds = [
+        liveT.creatorId,
+        liveT.ownerOrganizerId || '',
+        ...(liveT.assignedManagers || []),
+      ].filter(Boolean);
 
-    if (initialStatus === 'approved') {
-      await updateDoc(doc(db, 'tournaments', tournament.id), {
-        participantCount: increment(1),
+      if (liveT.isSuspended) {
+        throw new Error('This tournament is temporarily suspended.');
+      }
+      if (liveT.status !== 'Registration Open') {
+        throw new Error('Registration is no longer open for this tournament.');
+      }
+      if (Number(liveT.participantCount || 0) >= Number(liveT.maxParticipants || 0)) {
+        throw new Error('This tournament has reached full capacity.');
+      }
+      if (existingSnap.exists()) {
+        const existingStatus = existingSnap.data()?.status;
+        if (existingStatus === 'approved') {
+          throw new Error('You are already an approved participant in this tournament.');
+        }
+        if (existingStatus === 'rejected') {
+          throw new Error('Your previous join request was declined by the organizer.');
+        }
+        throw new Error('You already have a pending join request for this tournament.');
+      }
+
+      tx.set(partRef, {
+        tournamentId: tournament.id,
+        tournamentName: liveTournamentName,
+        userId: userProfile.uid,
+        username: userProfile.username,
+        photoURL: userProfile.photoURL || '',
+        country: userProfile.country,
+        playerId: userProfile.playerId,
+        status: 'pending',
+        groupName: null,
+        contactPhone: sharePhone ? String(userProfile.phoneNumber || '').slice(0, 24) : '',
+        phoneConsent: sharePhone,
+        joinedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-    }
+    });
   } catch (err) {
+    if (
+      err instanceof Error &&
+      /already|no longer|full capacity|declined|suspended|pending/i.test(err.message)
+    ) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.WRITE, `tournamentParticipants/${docId}`);
   }
 
-  await createNotification({
-    userId: userProfile.uid,
-    title: 'Tournament Registration',
-    message:
-      initialStatus === 'approved'
-        ? `You successfully joined ${tournament.name}.`
-        : `Your registration for ${tournament.name} is pending organizer approval.`,
-    link: `/tournaments/${tournament.id}`,
-    type: 'tournament',
-  });
+  // Notify the tournament organizer(s) and managers immediately (non-blocking)
+  const uniqueOrganizers = Array.from(new Set(organizerIds)).filter((uid) => uid !== userProfile.uid);
+  await Promise.allSettled([
+    ...uniqueOrganizers.map((orgUid) =>
+      createNotification({
+        userId: orgUid,
+        title: 'New Join Request',
+        message: `${userProfile.username} requested to join ${liveTournamentName}. Open your Organizer Dashboard to accept or reject.`,
+        link: `/organizer?tournament=${tournament.id}&tab=players`,
+        type: 'tournament',
+      })
+    ),
+    createNotification({
+      userId: userProfile.uid,
+      title: 'Join Request Submitted',
+      message: `Your request to join ${liveTournamentName} is pending approval from the organizer.`,
+      link: `/tournaments/${tournament.id}`,
+      type: 'info',
+    }),
+  ]);
 
-  return initialStatus;
+  return 'pending';
 }
 
 export async function updateParticipantStatus(
   tournament: Tournament,
   participantDoc: TournamentParticipant,
-  nextStatus: 'approved' | 'rejected' | 'removed'
+  nextStatus: 'approved' | 'rejected' | 'removed',
+  actor?: { uid?: string; isAdmin?: boolean }
 ): Promise<void> {
   const partRef = doc(db, 'tournamentParticipants', participantDoc.id);
+  const tRef = doc(db, 'tournaments', tournament.id);
 
-  if (nextStatus === 'approved' && participantDoc.status !== 'approved') {
-    const approvedSnap = await getDocs(
-      query(
-        collection(db, 'tournamentParticipants'),
-        where('tournamentId', '==', tournament.id),
-        where('status', '==', 'approved'),
-        limit(100)
-      )
-    );
-    if (approvedSnap.size >= tournament.maxParticipants) {
-      throw new Error('Tournament has reached maximum participant capacity.');
-    }
+  if (
+    nextStatus === 'approved' &&
+    actor?.uid &&
+    !actor?.isAdmin &&
+    actor.uid === participantDoc.userId
+  ) {
+    throw new Error('Organizers cannot self-approve their own join request.');
+  }
 
-    try {
-      await updateDoc(partRef, { status: 'approved' });
-      await updateDoc(doc(db, 'tournaments', tournament.id), {
-        participantCount: increment(1),
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `tournamentParticipants/${participantDoc.id}`);
-    }
+  let didTransition = false;
+  let liveTournamentName = tournament.name;
 
-    await createNotification({
-      userId: participantDoc.userId,
-      title: 'Registration Approved',
-      message: `Your entry into ${tournament.name} has been approved.`,
-      link: `/tournaments/${tournament.id}`,
-      type: 'success',
-    });
-  } else if (nextStatus === 'rejected' || nextStatus === 'removed') {
-    const wasApproved = participantDoc.status === 'approved';
-    try {
-      await deleteDoc(partRef);
-      if (wasApproved) {
-        await updateDoc(doc(db, 'tournaments', tournament.id), {
-          participantCount: increment(-1),
+  try {
+    await runTransaction(db, async (tx) => {
+      const [tSnap, pSnap] = await Promise.all([tx.get(tRef), tx.get(partRef)]);
+      if (!tSnap.exists()) {
+        throw new Error('Tournament no longer exists.');
+      }
+      if (!pSnap.exists()) {
+        throw new Error('Join request was not found or has already been removed.');
+      }
+
+      const liveT = tSnap.data() as Tournament;
+      const liveP = pSnap.data() as TournamentParticipant;
+      liveTournamentName = liveT.name || tournament.name;
+
+      const currentStatus = liveP.status;
+      const currentCount = Number(liveT.participantCount || 0);
+      const maxCount = Number(liveT.maxParticipants || 0);
+
+      if (nextStatus === 'approved') {
+        if (currentStatus === 'approved') {
+          return;
+        }
+        if (currentCount >= maxCount) {
+          throw new Error('Tournament has reached maximum participant capacity.');
+        }
+        tx.update(partRef, {
+          status: 'approved',
+          reviewedBy: actor?.uid || null,
+          reviewedAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+        tx.update(tRef, {
+          participantCount: currentCount + 1,
+          updatedAt: serverTimestamp(),
+        });
+        didTransition = true;
+      } else if (nextStatus === 'rejected') {
+        if (currentStatus === 'rejected') {
+          return;
+        }
+        const wasApproved = currentStatus === 'approved';
+        // Preserve rejected request history — NEVER deleteDoc on rejection!
+        tx.update(partRef, {
+          status: 'rejected',
+          reviewedBy: actor?.uid || null,
+          reviewedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        if (wasApproved) {
+          tx.update(tRef, {
+            participantCount: Math.max(0, currentCount - 1),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        didTransition = true;
+      } else if (nextStatus === 'removed') {
+        const wasApproved = currentStatus === 'approved';
+        tx.delete(partRef);
+        if (wasApproved) {
+          tx.update(tRef, {
+            participantCount: Math.max(0, currentCount - 1),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        didTransition = true;
       }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `tournamentParticipants/${participantDoc.id}`);
+    });
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      /capacity|no longer|not found|already|self-approve/i.test(err.message)
+    ) {
+      throw err;
     }
+    handleFirestoreError(err, OperationType.UPDATE, `tournamentParticipants/${participantDoc.id}`);
+  }
 
+  if (!didTransition) return;
+
+  if (nextStatus === 'approved') {
     await createNotification({
       userId: participantDoc.userId,
-      title: nextStatus === 'rejected' ? 'Registration Rejected' : 'Removed from Tournament',
-      message: `You were ${nextStatus} from ${tournament.name}.`,
+      title: 'Join Request Approved',
+      message: `You have been accepted into ${liveTournamentName}! View fixtures and announcements now.`,
+      link: `/tournaments/${tournament.id}`,
+      type: 'success',
+    }).catch(() => {});
+  } else if (nextStatus === 'rejected') {
+    await createNotification({
+      userId: participantDoc.userId,
+      title: 'Join Request Declined',
+      message: `Your request to join ${liveTournamentName} was declined by the organizer.`,
       link: `/tournaments/${tournament.id}`,
       type: 'warning',
-    });
+    }).catch(() => {});
+  } else {
+    await createNotification({
+      userId: participantDoc.userId,
+      title: 'Removed from Tournament',
+      message: `You were removed from ${liveTournamentName} by the organizer.`,
+      link: `/tournaments/${tournament.id}`,
+      type: 'warning',
+    }).catch(() => {});
   }
 }
 
@@ -1452,27 +1613,88 @@ export async function requestMtnPaymentInstructions({
 }
 
 // -------------------- SUBSCRIPTIONS & MTN MOBILE MONEY PAYMENTS --------------------
-export async function activateFreeTrial(userProfile: UserProfile): Promise<Date> {
+export async function activateFreeTrial(
+  userProfile: UserProfile
+): Promise<{ activatedAt: Date; expiresAt: Date; deviceId: string }> {
   if (userProfile.email?.toLowerCase() === 'projectict81@gmail.com') {
-    throw new Error('Admin accounts already have full access.');
+    throw new Error('Super Admin accounts already have full organizer access.');
   }
 
-  // Strictly enforce One Device — One 7-Day Free Trial on the server (never writes directly from client)
+  // 1. Check permanent immutable Firestore organizerTrials record first
+  const trialRef = doc(db, 'organizerTrials', userProfile.uid);
+  const existingTrialSnap = await getDoc(trialRef);
+  if (existingTrialSnap.exists()) {
+    const existingData = existingTrialSnap.data();
+    const exp = existingData?.expiresAt?.toDate
+      ? existingData.expiresAt.toDate()
+      : existingData?.expiresAt
+        ? new Date(existingData.expiresAt)
+        : null;
+    if (exp && exp.getTime() > Date.now()) {
+      const act = existingData?.activatedAt?.toDate
+        ? existingData.activatedAt.toDate()
+        : new Date(exp.getTime() - 7 * 24 * 60 * 60 * 1000);
+      return {
+        activatedAt: act,
+        expiresAt: exp,
+        deviceId: String(existingData?.deviceId || 'verified'),
+      };
+    }
+    throw new Error(
+      'Your one-time 7-day Organizer Free Week has already been used and has expired. Subscribe with a Weekly or Monthly Organizer Pass to keep hosting.'
+    );
+  }
+
+  // 2. Enforce atomic One Device — One 7-Day Free Trial check on Express server
   const claim = await claimServerFreeTrial();
   if (!claim.ok || !claim.expiresAt) {
-    throw new Error(claim.error || 'This device is not eligible for another free trial.');
+    throw new Error(claim.error || 'This device is not eligible for another free week.');
   }
 
-  const expiresDate = new Date(claim.expiresAt);
+  const activatedDate = claim.trialActivatedAt ? new Date(claim.trialActivatedAt) : new Date();
+  const expiresDate = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+
+  // 3. Persist permanently in immutable Firestore organizerTrials/{uid} (enforced with request.time)
+  try {
+    await setDoc(trialRef, {
+      uid: userProfile.uid,
+      status: 'active',
+      trialDays: 7,
+      activatedAt: serverTimestamp(),
+      expiresAt: Timestamp.fromDate(expiresDate),
+      deviceId: String(claim.deviceId || 'verified').slice(0, 80),
+      source: 'organizer_free_week',
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    // If document already existed due to race condition, surface clean message
+    const afterRace = await getDoc(trialRef).catch(() => null);
+    if (afterRace && afterRace.exists()) {
+      const data = afterRace.data();
+      const exp = data?.expiresAt?.toDate ? data.expiresAt.toDate() : expiresDate;
+      const act = data?.activatedAt?.toDate ? data.activatedAt.toDate() : activatedDate;
+      if (exp.getTime() > Date.now()) {
+        return { activatedAt: act, expiresAt: exp, deviceId: String(data?.deviceId || 'verified') };
+      }
+      throw new Error('Your one-time 7-day Organizer Free Week has already been used.');
+    }
+    handleFirestoreError(err, OperationType.CREATE, `organizerTrials/${userProfile.uid}`);
+  }
+
   await createNotification({
     userId: userProfile.uid,
-    title: 'Free Trial Activated',
-    message: 'Your 7-day Starter Free Week is active. You can now join and create tournaments.',
-    link: '/subscription',
+    title: 'Organizer Free Week Activated',
+    message:
+      'Your 7-day Organizer Starter Free Week is now active! You can create tournaments and manage player requests immediately.',
+    link: '/organizer',
     type: 'success',
   }).catch(() => {});
 
-  return expiresDate;
+  return {
+    activatedAt: activatedDate,
+    expiresAt: expiresDate,
+    deviceId: String(claim.deviceId || 'verified'),
+  };
 }
 
 export async function submitSubscriptionPayment({

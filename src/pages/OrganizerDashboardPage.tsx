@@ -1,23 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   collection,
-  doc,
   getDocs,
   limit,
+  onSnapshot,
   query,
-  serverTimestamp,
-  updateDoc,
   where,
 } from 'firebase/firestore';
 import {
   AlertTriangle,
   BarChart3,
+  Bell,
   CalendarClock,
   CheckCircle2,
   ClipboardCheck,
+  Clock,
   LayoutDashboard,
   Megaphone,
+  Phone,
   PlusCircle,
   RefreshCw,
   ShieldBan,
@@ -29,8 +30,24 @@ import {
 import { db, formatFirebaseError } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
-import type { Announcement, Match, Tournament, TournamentParticipant } from '../types';
+import type {
+  Announcement,
+  Match,
+  NotificationItem,
+  Tournament,
+  TournamentParticipant,
+} from '../types';
 import { canManageTournament } from '../utils/rbac';
+import { formatDateTime, getTimestampSeconds } from '../utils/constants';
+import { formatPhoneDisplay } from '../utils/phone';
+import {
+  getOrganizerAccessExpiry,
+  getSubscriptionStateLabel,
+  getTrialCountdown,
+  hasActiveOrganizerTrial,
+  parseSubscriptionDate,
+} from '../utils/subscription';
+import { activateFreeTrial, updateParticipantStatus } from '../services/dbService';
 import { setMatchPostponed, setTournamentPlayerEligibility } from '../services/rbacService';
 import { Modal, Spinner, StatusText } from '../components/UI';
 
@@ -43,18 +60,47 @@ type OrgTab =
   | 'analytics';
 
 export default function OrganizerDashboardPage() {
-  const { currentUser, userProfile, rbacSubject, isSuperAdmin, organizerRecord, canonicalRole } =
-    useAuth();
+  const {
+    currentUser,
+    userProfile,
+    rbacSubject,
+    isSuperAdmin,
+    organizerRecord,
+    organizerTrial,
+    serverTrialStatus,
+    hasActiveOrganizerAccess,
+    refreshTrialStatus,
+    canonicalRole,
+  } = useAuth();
   const { addToast } = useToast();
+  const [searchParams] = useSearchParams();
 
-  const [tab, setTab] = useState<OrgTab>('tournaments');
+  const initialTab = (searchParams.get('tab') as OrgTab | null) || 'tournaments';
+  const [tab, setTab] = useState<OrgTab>(
+    ['tournaments', 'players', 'matches', 'disputes', 'announcements', 'analytics'].includes(
+      initialTab
+    )
+      ? initialTab
+      : 'tournaments'
+  );
+  const [playerFilter, setPlayerFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>(
+    searchParams.get('tab') === 'players' ? 'pending' : 'all'
+  );
   const [loading, setLoading] = useState(true);
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
-  const [selectedTournamentId, setSelectedTournamentId] = useState('');
+  const [selectedTournamentId, setSelectedTournamentId] = useState(
+    searchParams.get('tournament') || ''
+  );
   const [participants, setParticipants] = useState<TournamentParticipant[]>([]);
   const [matches, setMatches] = useState<Match[]>([]);
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
+  const [recentNotifs, setRecentNotifs] = useState<NotificationItem[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [activatingTrial, setActivatingTrial] = useState(false);
+  const [trialBanner, setTrialBanner] = useState<{ kind: 'success' | 'error'; text: string } | null>(
+    null
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [eligibilityTarget, setEligibilityTarget] = useState<{
     participant: TournamentParticipant;
@@ -64,6 +110,11 @@ export default function OrganizerDashboardPage() {
 
   const [postponeTarget, setPostponeTarget] = useState<Match | null>(null);
   const [postponeReason, setPostponeReason] = useState('');
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const loadTournaments = useCallback(async () => {
     if (!currentUser) return;
@@ -128,6 +179,42 @@ export default function OrganizerDashboardPage() {
     }
   }, [selectedTournamentId, loadTournamentDetails]);
 
+  // Real-time join requests listener for the selected tournament
+  useEffect(() => {
+    if (!selectedTournamentId || !currentUser) return;
+    const unsub = onSnapshot(
+      query(
+        collection(db, 'tournamentParticipants'),
+        where('tournamentId', '==', selectedTournamentId),
+        limit(150)
+      ),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<TournamentParticipant, 'id'>) }))
+          .sort((a, b) => getTimestampSeconds(b.joinedAt) - getTimestampSeconds(a.joinedAt));
+        setParticipants(list);
+      },
+      () => {}
+    );
+    return () => unsub();
+  }, [selectedTournamentId, currentUser]);
+
+  // Real-time inline notification feed for organizer alerts
+  useEffect(() => {
+    if (!currentUser) return;
+    const unsub = onSnapshot(
+      query(collection(db, 'notifications'), where('userId', '==', currentUser.uid), limit(8)),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<NotificationItem, 'id'>) }))
+          .sort((a, b) => getTimestampSeconds(b.createdAt) - getTimestampSeconds(a.createdAt));
+        setRecentNotifs(list.slice(0, 5));
+      },
+      () => {}
+    );
+    return () => unsub();
+  }, [currentUser]);
+
   const selectedTournament = useMemo(
     () => tournaments.find((t) => t.id === selectedTournamentId) || null,
     [tournaments, selectedTournamentId]
@@ -170,17 +257,56 @@ export default function OrganizerDashboardPage() {
     };
   }, [participants, matches]);
 
+  const filteredParticipants = useMemo(() => {
+    if (playerFilter === 'all') return participants;
+    return participants.filter((p) => p.status === playerFilter);
+  }, [participants, playerFilter]);
+
+  async function handleStartFreeWeek() {
+    if (!userProfile) return;
+    setActivatingTrial(true);
+    setTrialBanner(null);
+    try {
+      const res = await activateFreeTrial(userProfile);
+      await refreshTrialStatus();
+      setNowMs(Date.now());
+      const expStr = res.expiresAt.toLocaleDateString('en-GB', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+      });
+      setTrialBanner({
+        kind: 'success',
+        text: `Free week activated successfully! Active until ${expStr}.`,
+      });
+      addToast('Organizer Free Week activated!', 'success');
+    } catch (err) {
+      await refreshTrialStatus();
+      const msg = formatFirebaseError(err, 'Could not activate free week.');
+      setTrialBanner({ kind: 'error', text: msg });
+      addToast(msg, 'error');
+    } finally {
+      setActivatingTrial(false);
+    }
+  }
+
   async function handleRegistrationDecision(
     p: TournamentParticipant,
     decision: 'approved' | 'rejected'
   ) {
+    if (!selectedTournament || !currentUser) return;
     setBusyId(p.id);
     try {
-      await updateDoc(doc(db, 'tournamentParticipants', p.id), {
-        status: decision,
-        updatedAt: serverTimestamp(),
+      await updateParticipantStatus(selectedTournament, p, decision, {
+        uid: currentUser.uid,
+        isAdmin: isSuperAdmin,
       });
-      addToast(`${p.username} ${decision}.`, decision === 'approved' ? 'success' : 'info');
+      addToast(
+        decision === 'approved'
+          ? `${p.username} accepted and notified!`
+          : `${p.username} rejected and notified.`,
+        decision === 'approved' ? 'success' : 'info'
+      );
       if (selectedTournamentId) await loadTournamentDetails(selectedTournamentId);
     } catch (err) {
       addToast(formatFirebaseError(err, 'Could not update player status.'), 'error');
@@ -285,6 +411,113 @@ export default function OrganizerDashboardPage() {
           )}
         </div>
       </div>
+
+      {/* Organizer Free-Week & Plan Status Card */}
+      <div className="glass-panel rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+            <Clock className="w-4 h-4 text-[#f5b82e]" />
+            <span className="text-slate-300">Organizer Hosting Status:</span>
+            <span className={hasActiveOrganizerAccess ? 'text-[#22c55e]' : 'text-[#f5b82e]'}>
+              {getSubscriptionStateLabel(userProfile, organizerTrial, serverTrialStatus)}
+            </span>
+          </div>
+          {(() => {
+            const exp = getOrganizerAccessExpiry(userProfile, organizerTrial, serverTrialStatus);
+            const act =
+              parseSubscriptionDate(organizerTrial?.activatedAt) ||
+              (serverTrialStatus?.trialActivatedAt
+                ? new Date(serverTrialStatus.trialActivatedAt)
+                : null);
+            const cd = getTrialCountdown(exp, nowMs);
+            if (isSuperAdmin) {
+              return (
+                <p className="text-xs text-slate-400">
+                  Super Admin account has unlimited hosting access.
+                </p>
+              );
+            }
+            if (hasActiveOrganizerAccess && exp) {
+              return (
+                <p className="text-xs text-slate-300 tabular-nums">
+                  <span className="font-mono font-bold text-[#22c55e]">{cd.label}</span>
+                  {act && ` · Activated ${act.toLocaleDateString('en-GB')}`}
+                  {` · Expires ${exp.toLocaleDateString('en-GB')}`}
+                </p>
+              );
+            }
+            return (
+              <p className="text-xs text-slate-400">
+                {organizerTrial || userProfile?.freeTrialUsed
+                  ? 'Your one-time 7-day Organizer Free Week has been used. Renew via MTN MoMo to keep hosting.'
+                  : 'Start your one-time 7-day Organizer Free Week right here to host and manage cups.'}
+              </p>
+            );
+          })()}
+          {trialBanner && (
+            <p
+              className={`text-xs font-semibold pt-1 ${
+                trialBanner.kind === 'success' ? 'text-[#22c55e]' : 'text-red-300'
+              }`}
+            >
+              {trialBanner.text}
+            </p>
+          )}
+        </div>
+        {!isSuperAdmin && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {!hasActiveOrganizerAccess &&
+              !hasActiveOrganizerTrial(organizerTrial, nowMs) &&
+              !organizerTrial &&
+              !userProfile?.freeTrialUsed && (
+                <button
+                  type="button"
+                  disabled={activatingTrial}
+                  onClick={() => void handleStartFreeWeek()}
+                  className="px-4 py-2 rounded-xl bg-[#22c55e] hover:bg-[#16a34a] text-[#050814] text-xs font-bold transition-colors disabled:opacity-50"
+                >
+                  {activatingTrial ? 'Activating Free Week...' : 'Start Free Week'}
+                </button>
+              )}
+            <Link
+              to="/subscription"
+              className="px-4 py-2 rounded-xl btn-glass-secondary text-xs font-semibold"
+            >
+              Manage Plans &amp; MTN
+            </Link>
+          </div>
+        )}
+      </div>
+
+      {/* Inline Real-Time Notification Feed */}
+      {recentNotifs.length > 0 && (
+        <div className="glass-panel rounded-2xl p-4 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-bold text-[#22d3ee] inline-flex items-center gap-1.5">
+              <Bell className="w-3.5 h-3.5" /> Live Organizer Alerts
+            </p>
+            <Link to="/notifications" className="text-[11px] text-slate-300 hover:text-[#22d3ee]">
+              View All →
+            </Link>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+            {recentNotifs.slice(0, 3).map((n) => (
+              <Link
+                key={n.id}
+                to={n.link || '/notifications'}
+                className={`rounded-xl border px-3 py-2 text-xs transition-colors ${
+                  n.read
+                    ? 'border-white/[0.1] bg-white/[0.03] text-slate-300'
+                    : 'border-[#22d3ee]/40 bg-[#22d3ee]/[0.08] text-white'
+                }`}
+              >
+                <p className="font-semibold truncate">{n.title}</p>
+                <p className="text-[11px] opacity-80 truncate mt-0.5">{n.message}</p>
+              </Link>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Tournament Scope Selector */}
       {tournaments.length > 0 && (
@@ -454,105 +687,163 @@ export default function OrganizerDashboardPage() {
         </div>
       )}
 
-      {/* PLAYERS TAB (TOURNAMENT-SCOPED ONLY) */}
+      {/* PLAYERS & JOIN REQUESTS TAB (TOURNAMENT-SCOPED ONLY) */}
       {tab === 'players' && (
-        <div className="glass-panel rounded-2xl overflow-x-auto">
-          {!selectedTournament ? (
-            <p className="p-8 text-sm text-slate-400 text-center">Select a tournament above.</p>
-          ) : participants.length === 0 ? (
-            <p className="p-8 text-sm text-slate-400 text-center">
-              No players have registered for {selectedTournament.name} yet.
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  { key: 'all', label: `All (${participants.length})` },
+                  { key: 'pending', label: `Pending (${stats.pendingPlayers})` },
+                  { key: 'approved', label: `Approved (${stats.approvedPlayers})` },
+                  {
+                    key: 'rejected',
+                    label: `Rejected (${participants.filter((p) => p.status === 'rejected').length})`,
+                  },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.key}
+                  type="button"
+                  onClick={() => setPlayerFilter(f.key)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                    playerFilter === f.key
+                      ? 'bg-[#22d3ee]/20 text-[#22d3ee] border border-[#22d3ee]/45'
+                      : 'border border-white/[0.12] bg-white/[0.04] text-slate-300 hover:text-white'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Rejected requests stay archived for record history.
             </p>
-          ) : (
-            <table className="w-full text-sm text-left">
-              <thead className="border-b border-white/[0.12] text-xs text-slate-400">
-                <tr>
-                  <th className="px-4 py-3 font-medium">Player</th>
-                  <th className="px-4 py-3 font-medium">Country</th>
-                  <th className="px-4 py-3 font-medium">Registration</th>
-                  <th className="px-4 py-3 font-medium">Cup Eligibility</th>
-                  <th className="px-4 py-3 text-right font-medium">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-white/[0.1]">
-                {participants.map((p) => (
-                  <tr key={p.id} className="hover:bg-white/[0.06]">
-                    <td className="px-4 py-3">
-                      <div className="font-semibold text-white">{p.username}</div>
-                      <div className="font-mono text-xs text-slate-400">{p.playerId}</div>
-                    </td>
-                    <td className="px-4 py-3 text-slate-300">{p.country}</td>
-                    <td className="px-4 py-3">
-                      <span
-                        className={`text-xs font-semibold capitalize ${
-                          p.status === 'approved'
-                            ? 'text-[#22c55e]'
-                            : p.status === 'rejected'
-                            ? 'text-red-400'
-                            : 'text-[#f5b82e]'
-                        }`}
-                      >
-                        {p.status}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3">
-                      <span
-                        className={`text-xs font-semibold capitalize ${
-                          !p.eligibilityStatus || p.eligibilityStatus === 'active'
-                            ? 'text-[#22d3ee]'
-                            : 'text-amber-300'
-                        }`}
-                      >
-                        {p.eligibilityStatus || 'active'}
-                      </span>
-                      {p.disqualifiedReason && (
-                        <p className="text-[11px] text-slate-400 mt-0.5">{p.disqualifiedReason}</p>
-                      )}
-                    </td>
-                    <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
-                      {p.status === 'pending' && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={busyId === p.id}
-                            onClick={() => void handleRegistrationDecision(p, 'approved')}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#22c55e] text-[#050814] text-xs font-bold"
-                          >
-                            <CheckCircle2 className="w-3.5 h-3.5" /> Approve
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busyId === p.id}
-                            onClick={() => void handleRegistrationDecision(p, 'rejected')}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-400/40 text-red-300 text-xs font-semibold"
-                          >
-                            <XCircle className="w-3.5 h-3.5" /> Reject
-                          </button>
-                        </>
-                      )}
-                      {p.eligibilityStatus === 'disqualified' || p.eligibilityStatus === 'suspended' ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEligibilityTarget({ participant: p, nextStatus: 'active' });
-                            setEligibilityReason('');
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg border border-[#22d3ee]/40 text-[#22d3ee] text-xs font-semibold"
+          </div>
+
+          <div className="glass-panel rounded-2xl overflow-x-auto">
+            {!selectedTournament ? (
+              <p className="p-8 text-sm text-slate-400 text-center">Select a tournament above.</p>
+            ) : filteredParticipants.length === 0 ? (
+              <p className="p-8 text-sm text-slate-400 text-center">
+                No players match this filter for {selectedTournament.name}.
+              </p>
+            ) : (
+              <table className="w-full text-sm text-left">
+                <thead className="border-b border-white/[0.12] text-xs text-slate-400">
+                  <tr>
+                    <th className="px-4 py-3 font-medium">Player</th>
+                    <th className="px-4 py-3 font-medium">Contact (Consented)</th>
+                    <th className="px-4 py-3 font-medium">Status</th>
+                    <th className="px-4 py-3 font-medium">Requested</th>
+                    <th className="px-4 py-3 font-medium">Cup Eligibility</th>
+                    <th className="px-4 py-3 text-right font-medium">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.1]">
+                  {filteredParticipants.map((p) => (
+                    <tr key={p.id} className="hover:bg-white/[0.06]">
+                      <td className="px-4 py-3">
+                        <Link
+                          to={`/profile/${p.userId}`}
+                          className="font-semibold text-white hover:text-[#22d3ee]"
                         >
-                          Reinstate
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEligibilityTarget({ participant: p, nextStatus: 'disqualified' });
-                            setEligibilityReason('');
-                          }}
+                          {p.username}
+                        </Link>
+                        <div className="font-mono text-xs text-slate-400">
+                          {p.country} · {p.playerId}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-xs">
+                        {p.phoneConsent && p.contactPhone ? (
+                          <span className="inline-flex items-center gap-1 font-mono text-[#22d3ee]">
+                            <Phone className="w-3 h-3" />
+                            {formatPhoneDisplay(p.contactPhone)}
+                          </span>
+                        ) : (
+                          <span className="text-slate-500">Private</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={`text-xs font-semibold capitalize ${
+                            p.status === 'approved'
+                              ? 'text-[#22c55e]'
+                              : p.status === 'rejected'
+                              ? 'text-red-400'
+                              : 'text-[#f5b82e]'
+                          }`}
+                        >
+                          {p.status === 'pending' ? 'Pending Approval' : p.status}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-400 whitespace-nowrap">
+                        {formatDateTime(p.joinedAt)}
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={`text-xs font-semibold capitalize ${
+                            !p.eligibilityStatus || p.eligibilityStatus === 'active'
+                              ? 'text-[#22d3ee]'
+                              : 'text-amber-300'
+                          }`}
+                        >
+                          {p.eligibilityStatus || 'active'}
+                        </span>
+                        {p.disqualifiedReason && (
+                          <p className="text-[11px] text-slate-400 mt-0.5">{p.disqualifiedReason}</p>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
+                        {p.status === 'pending' && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busyId === p.id || p.userId === currentUser?.uid}
+                              onClick={() => void handleRegistrationDecision(p, 'approved')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#22c55e] text-[#050814] text-xs font-bold disabled:opacity-40"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" /> Accept Player
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId === p.id}
+                              onClick={() => void handleRegistrationDecision(p, 'rejected')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-400/40 text-red-300 text-xs font-semibold disabled:opacity-40"
+                            >
+                              <XCircle className="w-3.5 h-3.5" /> Reject Player
+                            </button>
+                          </>
+                        )}
+                        {p.status === 'approved' &&
+                          (p.eligibilityStatus === 'disqualified' ||
+                          p.eligibilityStatus === 'suspended' ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEligibilityTarget({ participant: p, nextStatus: 'active' });
+                                setEligibilityReason('');
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg border border-[#22d3ee]/40 text-[#22d3ee] text-xs font-semibold"
+                            >
+                              Reinstate
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEligibilityTarget({
+                                  participant: p,
+                                  nextStatus: 'disqualified',
+                                });
+                                setEligibilityReason('');
+                              }}
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-400/40 text-amber-300 text-xs font-semibold"
                         >
                           <ShieldBan className="w-3.5 h-3.5" /> Disqualify
                         </button>
-                      )}
+                      ))}
                     </td>
                   </tr>
                 ))}
@@ -561,6 +852,7 @@ export default function OrganizerDashboardPage() {
           )}
           <div className="px-4 py-3 border-t border-white/[0.1] text-xs text-slate-400">
             Organizer actions apply strictly to this tournament. Only a Super Admin can suspend a player account platform-wide.
+          </div>
           </div>
         </div>
       )}

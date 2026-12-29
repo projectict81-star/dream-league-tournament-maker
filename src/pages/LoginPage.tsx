@@ -9,6 +9,7 @@ import {
   recordLoginSuccess,
 } from '../services/securityService';
 import { Modal } from '../components/UI';
+import PhoneAuthPanel from '../components/PhoneAuthPanel';
 
 const ADMIN_EMAIL = 'projectict81@gmail.com';
 
@@ -17,6 +18,7 @@ export default function LoginPage() {
   const { addToast } = useToast();
   const navigate = useNavigate();
 
+  const [authTab, setAuthTab] = useState<'email' | 'phone'>('email');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -100,57 +102,94 @@ export default function LoginPage() {
           </p>
         </div>
 
+        <div className="mb-5 grid grid-cols-2 gap-1 rounded-lg border border-white/[0.14] bg-white/[0.04] p-1">
+          <button
+            type="button"
+            onClick={() => {
+              setAuthTab('email');
+              setError('');
+            }}
+            className={`py-2 rounded-md text-xs font-bold transition-colors ${
+              authTab === 'email' ? 'bg-white/[0.12] text-[#22d3ee]' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Email &amp; Password
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setAuthTab('phone');
+              setError('');
+            }}
+            className={`py-2 rounded-md text-xs font-bold transition-colors ${
+              authTab === 'phone' ? 'bg-white/[0.12] text-[#22d3ee]' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            🇺🇬 Phone (+256)
+          </button>
+        </div>
+
         {error && (
           <div className="mb-5 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
             {error}
           </div>
         )}
 
-        <form onSubmit={handleLogin} className="space-y-4">
-          <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1.5">Email Address</label>
-            <input
-              required
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="player@example.com"
-              className="w-full rounded-lg bg-white/[0.08] backdrop-blur-[12px] border border-white/[0.14] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-[#22d3ee] focus:outline-none"
-            />
-          </div>
-
-          <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <label className="block text-xs font-medium text-slate-300">Password</label>
-              <button
-                type="button"
-                onClick={() => {
-                  setResetEmail(email);
-                  setForgotOpen(true);
-                }}
-                className="text-xs text-[#22d3ee] hover:underline"
-              >
-                Forgot password?
-              </button>
+        {authTab === 'phone' ? (
+          <PhoneAuthPanel
+            mode="login"
+            onSuccess={() => {
+              addToast('Signed in with phone number.', 'success');
+              navigate('/dashboard');
+            }}
+          />
+        ) : (
+          <form onSubmit={handleLogin} className="space-y-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-300 mb-1.5">Email Address</label>
+              <input
+                required
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="player@example.com"
+                className="w-full rounded-lg bg-white/[0.08] backdrop-blur-[12px] border border-white/[0.14] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-[#22d3ee] focus:outline-none"
+              />
             </div>
-            <input
-              required
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Enter your password"
-              className="w-full rounded-lg bg-white/[0.08] backdrop-blur-[12px] border border-white/[0.14] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-[#22d3ee] focus:outline-none"
-            />
-          </div>
 
-          <button
-            disabled={submitting}
-            type="submit"
-            className="w-full py-3 rounded-lg btn-glass-primary font-bold text-sm transition-colors disabled:opacity-50"
-          >
-            {submitting ? 'Signing In...' : 'Sign In'}
-          </button>
-        </form>
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-xs font-medium text-slate-300">Password</label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setResetEmail(email);
+                    setForgotOpen(true);
+                  }}
+                  className="text-xs text-[#22d3ee] hover:underline"
+                >
+                  Forgot password?
+                </button>
+              </div>
+              <input
+                required
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Enter your password"
+                className="w-full rounded-lg bg-white/[0.08] backdrop-blur-[12px] border border-white/[0.14] px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-[#22d3ee] focus:outline-none"
+              />
+            </div>
+
+            <button
+              disabled={submitting}
+              type="submit"
+              className="w-full py-3 rounded-lg btn-glass-primary font-bold text-sm transition-colors disabled:opacity-50"
+            >
+              {submitting ? 'Signing In...' : 'Sign In'}
+            </button>
+          </form>
+        )}
 
         <div className="my-5 flex items-center gap-3 text-xs text-slate-400">
           <div className="h-px flex-1 bg-white/[0.14]" />

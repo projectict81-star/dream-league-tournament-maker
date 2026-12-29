@@ -1,24 +1,26 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { collection, getDocs, limit, query, where } from 'firebase/firestore';
-import { Edit3 } from 'lucide-react';
+import { Edit3, Phone, ShieldCheck } from 'lucide-react';
 import { db } from '../firebase';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import type { Match, TournamentParticipant, UserProfile } from '../types';
 import { COUNTRIES } from '../utils/constants';
+import { formatPhoneDisplay } from '../utils/phone';
 import {
-  getDaysRemaining,
-  getSubscriptionExpiryDate,
+  getOrganizerAccessExpiry,
   getSubscriptionStateLabel,
-  hasActiveSubscription,
+  getTrialCountdown,
 } from '../utils/subscription';
 import { getUserProfile, updateUserProfile } from '../services/dbService';
 import { Avatar, EmptyState, MatchCard, Modal, Spinner } from '../components/UI';
+import PhoneAuthPanel from '../components/PhoneAuthPanel';
 
 export default function ProfilePage() {
   const { uid } = useParams<{ uid: string }>();
-  const { currentUser, isAdmin } = useAuth();
+  const { currentUser, isAdmin, organizerTrial, serverTrialStatus, hasActiveOrganizerAccess } =
+    useAuth();
   const { addToast } = useToast();
 
   const targetUid = uid || currentUser?.uid;
@@ -30,7 +32,13 @@ export default function ProfilePage() {
   const [loading, setLoading] = useState(true);
 
   const [editOpen, setEditOpen] = useState(false);
-  const [editForm, setEditForm] = useState({ username: '', fullName: '', country: 'Uganda' });
+  const [linkPhoneOpen, setLinkPhoneOpen] = useState(false);
+  const [editForm, setEditForm] = useState({
+    username: '',
+    fullName: '',
+    country: 'Uganda',
+    phoneConsentForOrganizers: false,
+  });
   const [saving, setSaving] = useState(false);
 
   const load = useCallback(async () => {
@@ -55,6 +63,7 @@ export default function ProfilePage() {
           username: pData.username || '',
           fullName: pData.fullName || '',
           country: pData.country || 'Uganda',
+          phoneConsentForOrganizers: Boolean(pData.phoneConsentForOrganizers),
         });
       }
       setTournaments(
@@ -136,28 +145,67 @@ export default function ProfilePage() {
       </div>
 
       {isOwnProfile && (
-        <div className="rounded-xl border border-white/[0.14] bg-white/[0.06] backdrop-blur-[15px] px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="text-sm">
-            <span className="text-slate-400">Subscription: </span>
-            <span
-              className={`font-semibold ${
-                hasActiveSubscription(profile) ? 'text-[#22C55E]' : 'text-[#F5B82E]'
-              }`}
-            >
-              {getSubscriptionStateLabel(profile)}
-            </span>
-            {profile.email?.toLowerCase() !== 'projectict81@gmail.com' && hasActiveSubscription(profile) && getSubscriptionExpiryDate(profile) && (
-              <span className="text-xs text-slate-400 ml-2 font-mono tabular-nums">
-                ({getDaysRemaining(profile)} days left)
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="rounded-xl border border-white/[0.14] bg-white/[0.06] backdrop-blur-[15px] px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="text-sm">
+              <span className="text-slate-400">Organizer Hosting Plan: </span>
+              <span
+                className={`font-semibold ${
+                  hasActiveOrganizerAccess ? 'text-[#22C55E]' : 'text-[#F5B82E]'
+                }`}
+              >
+                {getSubscriptionStateLabel(profile, organizerTrial, serverTrialStatus)}
               </span>
+              {profile.email?.toLowerCase() !== 'projectict81@gmail.com' &&
+                hasActiveOrganizerAccess && (() => {
+                  const exp = getOrganizerAccessExpiry(profile, organizerTrial, serverTrialStatus);
+                  return exp ? (
+                    <span className="text-xs text-slate-400 ml-2 font-mono tabular-nums">
+                      ({getTrialCountdown(exp).label})
+                    </span>
+                  ) : null;
+                })()}
+              <p className="text-[11px] text-slate-400 mt-1">
+                Joining tournaments as a player is always free.
+              </p>
+            </div>
+            <Link
+              to="/subscription"
+              className="text-xs font-bold text-[#22d3ee] hover:underline whitespace-nowrap"
+            >
+              Manage Plans →
+            </Link>
+          </div>
+
+          <div className="rounded-xl border border-white/[0.14] bg-white/[0.06] backdrop-blur-[15px] px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="text-sm space-y-1">
+              <p className="flex items-center gap-2 text-white font-semibold">
+                <Phone className="w-4 h-4 text-[#22d3ee]" />
+                {profile.phoneNumber ? (
+                  <span className="font-mono">{formatPhoneDisplay(profile.phoneNumber)}</span>
+                ) : (
+                  <span className="text-slate-300">No phone number linked</span>
+                )}
+              </p>
+              <p className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                <ShieldCheck className="w-3.5 h-3.5 text-[#22C55E] shrink-0" />
+                {profile.phoneNumber
+                  ? profile.phoneConsentForOrganizers
+                    ? 'Default consent ON: organizers can see your number when you join'
+                    : 'Private: only shared if you opt in on a join request'
+                  : 'Link a Ugandan (+256) number to sign in by SMS OTP too.'}
+              </p>
+            </div>
+            {!profile.phoneNumber && (
+              <button
+                type="button"
+                onClick={() => setLinkPhoneOpen(true)}
+                className="px-3.5 py-2 rounded-lg btn-glass-primary text-xs font-bold whitespace-nowrap shrink-0"
+              >
+                Link Phone (+256)
+              </button>
             )}
           </div>
-          <Link
-            to="/subscription"
-            className="text-xs font-bold text-[#22d3ee] hover:underline whitespace-nowrap"
-          >
-            Manage Plan &amp; MTN Payments →
-          </Link>
         </div>
       )}
 
@@ -257,6 +305,19 @@ export default function ProfilePage() {
               ))}
             </select>
           </div>
+          <label className="flex items-start gap-2.5 rounded-lg border border-white/[0.14] bg-white/[0.04] p-3 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={editForm.phoneConsentForOrganizers}
+              onChange={(e) =>
+                setEditForm({ ...editForm, phoneConsentForOrganizers: e.target.checked })
+              }
+              className="mt-0.5 accent-[#22d3ee]"
+            />
+            <span className="text-xs text-slate-300 leading-relaxed">
+              Allow tournament organizers to see my linked phone number by default when I request to join their tournaments.
+            </span>
+          </label>
           <button
             disabled={saving}
             type="submit"
@@ -265,6 +326,26 @@ export default function ProfilePage() {
             {saving ? 'Saving...' : 'Save Changes'}
           </button>
         </form>
+      </Modal>
+
+      <Modal
+        open={linkPhoneOpen}
+        onClose={() => setLinkPhoneOpen(false)}
+        title="Link Ugandan Phone Number (+256)"
+      >
+        <div className="space-y-4">
+          <p className="text-xs text-slate-300 leading-relaxed">
+            Linking a phone number keeps your exact account ID, role, organizer status, free week, and tournament history intact. You will be able to sign in with either your existing login or SMS OTP.
+          </p>
+          <PhoneAuthPanel
+            mode="link"
+            onSuccess={() => {
+              addToast('Phone number linked to your account!', 'success');
+              setLinkPhoneOpen(false);
+              void load();
+            }}
+          />
+        </div>
       </Modal>
     </div>
   );

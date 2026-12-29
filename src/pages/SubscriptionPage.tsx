@@ -15,12 +15,13 @@ import { requestTrialVerificationReview } from '../services/securityService';
 import { formatDateTime, getTimestampSeconds } from '../utils/constants';
 import {
   formatUgx,
-  getDaysRemaining,
+  getOrganizerAccessExpiry,
   getPlanName,
-  getSubscriptionExpiryDate,
   getSubscriptionStateLabel,
-  hasActiveSubscription,
+  getTrialCountdown,
+  hasActiveOrganizerTrial,
   PAID_PLANS,
+  parseSubscriptionDate,
   SUBSCRIPTION_PLANS,
 } from '../utils/subscription';
 import { Modal, Spinner } from '../components/UI';
@@ -30,6 +31,8 @@ export default function SubscriptionPage() {
     currentUser,
     userProfile,
     isAdmin,
+    organizerTrial,
+    hasActiveOrganizerAccess,
     serverTrialStatus,
     refreshTrialStatus,
     sendVerificationEmail,
@@ -41,6 +44,12 @@ export default function SubscriptionPage() {
   const [transactionId, setTransactionId] = useState('');
   const [note, setNote] = useState('');
   const [busyTrial, setBusyTrial] = useState(false);
+  const [trialFeedback, setTrialFeedback] = useState<{
+    kind: 'success' | 'error';
+    title: string;
+    message: string;
+  } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [submitting, setSubmitting] = useState(false);
   const [requestingDetails, setRequestingDetails] = useState(false);
   const [detailsRequested, setDetailsRequested] = useState(false);
@@ -53,6 +62,11 @@ export default function SubscriptionPage() {
   const [loadingPayments, setLoadingPayments] = useState(true);
   const [paymentsError, setPaymentsError] = useState<string | null>(null);
   const [retryKey, setRetryKey] = useState(0);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   useEffect(() => {
     if (!currentUser) return;
@@ -95,37 +109,38 @@ export default function SubscriptionPage() {
     return () => unsub();
   }, [currentUser, retryKey]);
 
+  const firestoreTrialActive = hasActiveOrganizerTrial(organizerTrial, nowMs);
   const serverTrialActive =
     serverTrialStatus?.status === 'active' &&
-    Boolean(serverTrialStatus.expiresAt && Date.parse(serverTrialStatus.expiresAt) > Date.now());
-  const isActive = hasActiveSubscription(userProfile) || serverTrialActive;
-  const serverExpiryDate =
-    serverTrialActive && serverTrialStatus?.expiresAt
-      ? new Date(serverTrialStatus.expiresAt)
-      : null;
-  const expiryDate = serverExpiryDate || getSubscriptionExpiryDate(userProfile);
-  const daysLeft = serverExpiryDate
-    ? Math.max(0, Math.ceil((serverExpiryDate.getTime() - Date.now()) / (24 * 60 * 60 * 1000)))
-    : getDaysRemaining(userProfile);
+    Boolean(serverTrialStatus.expiresAt && Date.parse(serverTrialStatus.expiresAt) > nowMs);
+  const isActive = hasActiveOrganizerAccess || firestoreTrialActive || serverTrialActive;
+  const activatedDate =
+    parseSubscriptionDate(organizerTrial?.activatedAt) ||
+    (serverTrialStatus?.trialActivatedAt ? new Date(serverTrialStatus.trialActivatedAt) : null);
+  const expiryDate = getOrganizerAccessExpiry(userProfile, organizerTrial, serverTrialStatus);
+  const countdown = getTrialCountdown(expiryDate, nowMs);
   const trialUsed =
-    Boolean(userProfile?.freeTrialUsed) ||
-    serverTrialStatus?.status === 'expired' ||
-    serverTrialStatus?.status === 'used_on_device';
+    !isActive &&
+    (Boolean(organizerTrial) ||
+      Boolean(userProfile?.freeTrialUsed) ||
+      serverTrialStatus?.status === 'expired' ||
+      serverTrialStatus?.status === 'used_on_device');
   const trialPendingReview = serverTrialStatus?.status === 'pending_review';
-  const trialNeedsVerification = serverTrialStatus?.status === 'verification_required';
+  const trialNeedsVerification =
+    !isActive && !trialUsed && serverTrialStatus?.status === 'verification_required';
   const hasPendingPayment = payments.some((p) => p.status === 'pending');
   const emailUnverified = Boolean(
     currentUser &&
       !currentUser.emailVerified &&
-      currentUser.providerData.some((p) => p.providerId === 'password')
+      currentUser.providerData.some((p) => p.providerId === 'password') &&
+      !currentUser.providerData.some((p) => p.providerId === 'phone')
   );
 
   useEffect(() => {
     if (currentUser) {
       void refreshTrialStatus();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentUser]);
+  }, [currentUser, refreshTrialStatus]);
 
   async function handleRequestDetails() {
     if (!userProfile) return;
@@ -144,13 +159,32 @@ export default function SubscriptionPage() {
   async function handleStartTrial() {
     if (!userProfile) return;
     setBusyTrial(true);
+    setTrialFeedback(null);
     try {
-      await activateFreeTrial(userProfile);
+      const result = await activateFreeTrial(userProfile);
       await refreshTrialStatus();
-      addToast('7-day Starter Free Week activated on this device.', 'success');
+      setNowMs(Date.now());
+      const expiryText = result.expiresAt.toLocaleString('en-GB', {
+        day: '2-digit',
+        month: 'short',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      setTrialFeedback({
+        kind: 'success',
+        title: 'Free week activated successfully',
+        message: `Your 7-day Organizer Starter Free Week is active until ${expiryText}. You can create tournaments immediately — no refresh needed.`,
+      });
+      addToast('Free week activated successfully!', 'success');
     } catch (err) {
       await refreshTrialStatus();
-      const msg = formatFirebaseError(err, 'Could not activate free trial.');
+      const msg = formatFirebaseError(err, 'Could not activate free week.');
+      setTrialFeedback({
+        kind: 'error',
+        title: 'Free week activation could not be completed',
+        message: msg,
+      });
       addToast(msg, 'error');
       if (msg.toLowerCase().includes('verify this device')) {
         setReviewOpen(true);
@@ -227,29 +261,70 @@ export default function SubscriptionPage() {
       {/* Page Header */}
       <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-white/[0.14] pb-6">
         <div>
-          <p className="text-xs font-semibold text-[#22d3ee] mb-1">DLS Arena Membership</p>
+          <p className="text-xs font-semibold text-[#22d3ee] mb-1">DLS Arena Hosting Plans</p>
           <h1 className="font-display text-4xl font-bold text-white leading-tight">
-            Plans &amp; MTN Payments
+            Organizer Plans &amp; MTN Payments
           </h1>
           <p className="text-sm text-slate-400 mt-1.5 max-w-2xl">
-            New players get a free 7-day Starter Week. Continue competing and hosting tournaments with affordable weekly or monthly passes paid via MTN Mobile Money.
+            Plans and the 7-day Starter Free Week are strictly for tournament organizers hosting competitions.{' '}
+            <span className="text-slate-200 font-semibold">
+              Players join tournaments completely free — no free week or pass required.
+            </span>
           </p>
         </div>
-        {isActive && (
+        <div className="flex flex-wrap gap-3 shrink-0">
+          {isActive && (
+            <Link
+              to="/create-tournament"
+              className="inline-flex items-center justify-center px-5 py-2.5 rounded-lg btn-glass-primary text-sm font-bold transition-colors whitespace-nowrap"
+            >
+              Create Tournament
+            </Link>
+          )}
           <Link
             to="/tournaments"
-            className="inline-flex items-center justify-center px-5 py-2.5 rounded-lg btn-glass-primary text-sm font-bold transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center justify-center px-4 py-2.5 rounded-lg border border-white/[0.16] bg-white/[0.06] text-sm font-semibold text-white hover:border-[#22d3ee]/60 transition-colors whitespace-nowrap"
           >
             Browse Tournaments
           </Link>
-        )}
+        </div>
       </div>
+
+      {/* Persistent Inline Free-Week Activation Feedback */}
+      {trialFeedback && (
+        <div
+          className={`rounded-xl border px-5 py-4 flex items-start justify-between gap-4 ${
+            trialFeedback.kind === 'success'
+              ? 'border-[#22C55E]/50 bg-[#22C55E]/10 text-[#bbf7d0]'
+              : 'border-red-400/50 bg-red-500/10 text-red-100'
+          }`}
+        >
+          <div className="flex items-start gap-3">
+            {trialFeedback.kind === 'success' ? (
+              <CheckCircle2 className="w-5 h-5 text-[#22C55E] shrink-0 mt-0.5" />
+            ) : (
+              <XCircle className="w-5 h-5 text-red-300 shrink-0 mt-0.5" />
+            )}
+            <div className="space-y-1">
+              <p className="text-sm font-bold">{trialFeedback.title}</p>
+              <p className="text-xs leading-relaxed opacity-90">{trialFeedback.message}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setTrialFeedback(null)}
+            className="text-xs underline opacity-80 hover:opacity-100 shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Email Verification Gate Banner */}
       {emailUnverified && (
         <div className="rounded-xl border border-amber-400/40 bg-amber-500/10 backdrop-blur-[12px] px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <p className="text-xs text-amber-100 leading-relaxed">
-            Verify your email address to unlock your one-time 7-day device free trial and protected payments.
+            Verify your email address to activate your one-time 7-day Organizer Free Week and protected MTN payments.
           </p>
           <button
             type="button"
@@ -263,36 +338,64 @@ export default function SubscriptionPage() {
       )}
 
       {/* Current Subscription Status Strip */}
-      <section className="grid grid-cols-1 sm:grid-cols-3 gap-px bg-[#2c3a6e] rounded-xl overflow-hidden border border-white/[0.14]">
+      <section className="grid grid-cols-1 sm:grid-cols-4 gap-px bg-[#2c3a6e] rounded-xl overflow-hidden border border-white/[0.14]">
         <div className="bg-white/[0.06] backdrop-blur-[15px] px-5 py-5">
-          <p className="text-xs text-slate-400 mb-1">Current Plan</p>
-          <p className="font-display text-2xl font-bold text-white">
-            {serverTrialActive ? 'Starter Free Week' : getSubscriptionStateLabel(userProfile)}
+          <p className="text-xs text-slate-400 mb-1">Organizer Plan</p>
+          <p className="font-display text-xl font-bold text-white">
+            {getSubscriptionStateLabel(userProfile, organizerTrial, serverTrialStatus)}
           </p>
         </div>
         <div className="bg-white/[0.06] backdrop-blur-[15px] px-5 py-5">
-          <p className="text-xs text-slate-400 mb-1">Access Status</p>
+          <p className="text-xs text-slate-400 mb-1">Status</p>
           <p
-            className={`font-display text-2xl font-bold ${
-              isActive ? 'text-[#22C55E]' : 'text-[#F5B82E]'
+            className={`font-display text-xl font-bold ${
+              isActive ? 'text-[#22C55E]' : trialUsed ? 'text-red-300' : 'text-[#F5B82E]'
             }`}
           >
-            {isAdmin ? 'Unlimited' : isActive ? 'Active' : hasPendingPayment ? 'Pending Review' : 'Inactive'}
+            {isAdmin
+              ? 'Unlimited'
+              : isActive
+              ? 'Active'
+              : hasPendingPayment
+              ? 'Pending Review'
+              : trialUsed
+              ? 'Expired'
+              : 'Not Activated'}
           </p>
         </div>
         <div className="bg-white/[0.06] backdrop-blur-[15px] px-5 py-5">
           <p className="text-xs text-slate-400 mb-1">Time Remaining</p>
-          <p className="font-mono text-2xl font-bold text-white tabular-nums">
-            {isAdmin
-              ? 'Admin'
-              : isActive && expiryDate
-              ? `${daysLeft} ${daysLeft === 1 ? 'day' : 'days'}`
-              : '0 days'}
+          <p className="font-mono text-xl font-bold text-white tabular-nums">
+            {isAdmin ? 'Admin' : isActive && expiryDate ? countdown.label : '0d 0h'}
           </p>
-          {!isAdmin && expiryDate && (
-            <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
-              {isActive ? 'Expires' : 'Expired'} {expiryDate.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })}
-            </p>
+        </div>
+        <div className="bg-white/[0.06] backdrop-blur-[15px] px-5 py-5">
+          <p className="text-xs text-slate-400 mb-1">Trial Dates</p>
+          {!isAdmin && (activatedDate || expiryDate) ? (
+            <div className="text-xs text-slate-200 space-y-0.5 tabular-nums">
+              {activatedDate && (
+                <p>
+                  Started:{' '}
+                  {activatedDate.toLocaleDateString('en-GB', {
+                    day: '2-digit',
+                    month: 'short',
+                    year: 'numeric',
+                  })}
+                </p>
+              )}
+              {expiryDate && (
+                <p className="text-slate-400">
+                  {isActive ? 'Expires' : 'Expired'}:{' '}
+                  {expiryDate.toLocaleDateString('en-GB', {
+                    day: '2-digit',
+                    month: 'short',
+                    year: 'numeric',
+                  })}
+                </p>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs text-slate-400">Starts only when you click Start Free Week</p>
           )}
         </div>
       </section>
@@ -353,9 +456,17 @@ export default function SubscriptionPage() {
                     <div className="w-full py-2.5 rounded-lg border border-white/[0.14] text-center text-xs font-semibold text-slate-400">
                       Included with Admin Role
                     </div>
-                  ) : isCurrentActive || serverTrialActive ? (
-                    <div className="w-full py-2.5 rounded-lg border border-[#22C55E]/40 text-center text-sm font-semibold text-[#22C55E]">
-                      Trial Active
+                  ) : isCurrentActive || firestoreTrialActive || serverTrialActive ? (
+                    <div className="space-y-1.5 text-center">
+                      <div className="w-full py-2.5 rounded-lg border border-[#22C55E]/40 bg-[#22C55E]/10 text-center text-sm font-semibold text-[#22C55E]">
+                        Free Week Active · {countdown.label}
+                      </div>
+                      <Link
+                        to="/create-tournament"
+                        className="block text-xs font-semibold text-[#22d3ee] hover:underline"
+                      >
+                        Go to Create Tournament →
+                      </Link>
                     </div>
                   ) : trialPendingReview ? (
                     <div className="w-full py-2.5 rounded-lg border border-amber-400/40 text-center text-xs font-semibold text-amber-200">
@@ -365,11 +476,11 @@ export default function SubscriptionPage() {
                     <div className="space-y-1.5 text-center">
                       <div className="w-full py-2.5 rounded-lg border border-white/[0.14] text-center text-sm font-semibold text-slate-400">
                         {serverTrialStatus?.status === 'used_on_device'
-                          ? 'Free Trial Already Used on This Device'
+                          ? 'Free Week Already Used on This Device'
                           : 'Free Week Already Used'}
                       </div>
                       <p className="text-[11px] text-slate-500">
-                        One 7-day trial per physical device. Choose a pass below to continue.
+                        One 7-day organizer trial per device. Choose a pass below to keep hosting.
                       </p>
                     </div>
                   ) : trialNeedsVerification ? (
@@ -387,7 +498,7 @@ export default function SubscriptionPage() {
                       onClick={() => void handleStartTrial()}
                       className="w-full py-2.5 rounded-lg bg-[#22C55E] hover:bg-[#16A34A] text-[#050814] font-bold text-sm transition-colors disabled:opacity-50"
                     >
-                      {busyTrial ? 'Verifying Device...' : 'Start Free Week'}
+                      {busyTrial ? 'Activating Free Week...' : 'Start Free Week'}
                     </button>
                   )
                 ) : (

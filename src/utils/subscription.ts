@@ -1,4 +1,10 @@
-import type { PaidPlanId, SubscriptionPlanId, TimestampLike, UserProfile } from '../types';
+import type {
+  OrganizerTrialRecord,
+  PaidPlanId,
+  SubscriptionPlanId,
+  TimestampLike,
+  UserProfile,
+} from '../types';
 
 export const MTN_PAYMENT_CHANNEL_ID = 'MTN_MOMO_OFFICIAL';
 
@@ -17,44 +23,44 @@ export const SUBSCRIPTION_PLANS: SubscriptionPlanDef[] = [
   {
     id: 'trial',
     name: 'Starter Free Week',
-    audience: 'For new players trying DLS Arena',
+    audience: 'For approved tournament organizers hosting their first cups',
     priceUgx: 0,
     durationDays: 7,
     cadenceLabel: 'First 7 days free',
     features: [
-      'Join open and private tournaments',
-      'Create and host your own competitions',
-      '5-letter DLS Live match codes',
-      'Dual-score & screenshot score verification',
+      'Create and host knockout, league, or group cups',
+      'Review and approve player join requests',
+      'Verify match scores & publish announcements',
+      'Players join tournaments free — no pass required',
     ],
   },
   {
     id: 'weekly',
-    name: 'Weekly Pass',
-    audience: 'For short cups and weekend ladders',
+    name: 'Weekly Organizer Pass',
+    audience: 'For short cups and weekend championships',
     priceUgx: 500,
     durationDays: 7,
     cadenceLabel: 'Per 7 days',
     features: [
-      'Join unlimited tournaments for 7 days',
-      'Host knockout, league, or group cups',
-      '5-letter DLS Live match codes',
-      'Full leaderboard ranking & notifications',
+      'Host unlimited tournaments for 7 days',
+      'Manage participants, brackets, and standings',
+      '5-letter DLS Live match codes & verification',
+      'Instant join request & dispute notifications',
     ],
   },
   {
     id: 'monthly',
-    name: 'Monthly Pass',
-    audience: 'For active competitors and organizers',
+    name: 'Monthly Organizer Pass',
+    audience: 'For active tournament organizers and leagues',
     priceUgx: 3000,
     durationDays: 30,
     cadenceLabel: 'Per 30 days',
     recommended: true,
     features: [
-      'Full tournament creation & entry for 30 days',
-      'Best value for multi-week leagues',
-      '5-letter DLS Live match codes',
-      'Priority MTN payment review & full stats',
+      'Full tournament creation & management for 30 days',
+      'Best value for multi-week championships',
+      'Priority MTN payment review & prize escrow tools',
+      'Players join your tournaments completely free',
     ],
   },
 ];
@@ -111,11 +117,110 @@ export function getDaysRemaining(profile?: UserProfile | null): number {
   return Math.ceil(diffMs / (24 * 60 * 60 * 1000));
 }
 
-export function getSubscriptionStateLabel(profile?: UserProfile | null): string {
+export interface TrialCountdown {
+  expired: boolean;
+  days: number;
+  hours: number;
+  minutes: number;
+  totalMs: number;
+  label: string;
+}
+
+export function getTrialCountdown(
+  expiresAt: Date | TimestampLike | null | undefined,
+  nowMs: number = Date.now()
+): TrialCountdown {
+  const date =
+    expiresAt instanceof Date
+      ? expiresAt
+      : parseSubscriptionDate(expiresAt as TimestampLike);
+  if (!date || Number.isNaN(date.getTime())) {
+    return { expired: true, days: 0, hours: 0, minutes: 0, totalMs: 0, label: 'Inactive' };
+  }
+  const totalMs = Math.max(0, date.getTime() - nowMs);
+  if (totalMs <= 0) {
+    return { expired: true, days: 0, hours: 0, minutes: 0, totalMs: 0, label: 'Expired' };
+  }
+  const totalMinutes = Math.floor(totalMs / 60000);
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const minutes = totalMinutes % 60;
+  const label =
+    days > 0
+      ? `${days}d ${hours}h remaining`
+      : hours > 0
+        ? `${hours}h ${minutes}m remaining`
+        : `${Math.max(1, minutes)}m remaining`;
+  return { expired: false, days, hours, minutes, totalMs, label };
+}
+
+export function hasActiveOrganizerTrial(
+  trial?: OrganizerTrialRecord | null,
+  nowMs: number = Date.now()
+): boolean {
+  if (!trial || trial.status !== 'active') return false;
+  const expiresAt = parseSubscriptionDate(trial.expiresAt);
+  if (!expiresAt) return false;
+  return expiresAt.getTime() > nowMs;
+}
+
+export function hasActiveOrganizerAccess(
+  profile?: UserProfile | null,
+  organizerTrial?: OrganizerTrialRecord | null,
+  serverTrial?: { status?: string; expiresAt?: string | null } | null,
+  nowMs: number = Date.now()
+): boolean {
+  if (profile?.email?.toLowerCase() === 'projectict81@gmail.com') return true;
+  if (hasActiveSubscription(profile)) return true;
+  if (hasActiveOrganizerTrial(organizerTrial, nowMs)) return true;
+  if (serverTrial?.status === 'active' && serverTrial.expiresAt) {
+    const exp = Date.parse(serverTrial.expiresAt);
+    if (!Number.isNaN(exp) && exp > nowMs) return true;
+  }
+  return false;
+}
+
+export function getOrganizerAccessExpiry(
+  profile?: UserProfile | null,
+  organizerTrial?: OrganizerTrialRecord | null,
+  serverTrial?: { status?: string; expiresAt?: string | null } | null
+): Date | null {
+  const candidates: Date[] = [];
+  const pExp = getSubscriptionExpiryDate(profile);
+  if (pExp && profile?.subscriptionStatus === 'active') candidates.push(pExp);
+  const tExp = parseSubscriptionDate(organizerTrial?.expiresAt);
+  if (tExp) candidates.push(tExp);
+  if (serverTrial?.expiresAt) {
+    const sExp = new Date(serverTrial.expiresAt);
+    if (!Number.isNaN(sExp.getTime())) candidates.push(sExp);
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.getTime() - a.getTime());
+  return candidates[0];
+}
+
+export function getSubscriptionStateLabel(
+  profile?: UserProfile | null,
+  organizerTrial?: OrganizerTrialRecord | null,
+  serverTrial?: { status?: string; expiresAt?: string | null } | null
+): string {
   if (!profile) return 'No Plan';
   if (profile.email?.toLowerCase() === 'projectict81@gmail.com') return 'Admin Access';
   if (hasActiveSubscription(profile)) {
     return getPlanName(profile.subscriptionPlan);
+  }
+  if (hasActiveOrganizerTrial(organizerTrial)) {
+    return 'Starter Free Week (Active)';
+  }
+  if (
+    serverTrial?.status === 'active' &&
+    serverTrial.expiresAt &&
+    Date.parse(serverTrial.expiresAt) > Date.now()
+  ) {
+    return 'Starter Free Week (Active)';
+  }
+  if (organizerTrial || profile.freeTrialUsed || serverTrial?.status === 'expired') {
+    return 'Free Week Used / Expired';
   }
   if (profile.subscriptionPlan && profile.subscriptionPlan !== 'none') {
     return 'Expired';

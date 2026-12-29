@@ -5,12 +5,14 @@ import { useToast } from '../contexts/ToastContext';
 import { formatFirebaseError } from '../firebase';
 import { COUNTRIES } from '../utils/constants';
 import { evaluatePasswordStrength } from '../utils/security';
+import PhoneAuthPanel from '../components/PhoneAuthPanel';
 
 export default function RegisterPage() {
   const { register, loginWithGoogle } = useAuth();
   const { addToast } = useToast();
   const navigate = useNavigate();
 
+  const [authTab, setAuthTab] = useState<'email' | 'phone'>('email');
   const [form, setForm] = useState({
     username: '',
     fullName: '',
@@ -82,12 +84,48 @@ export default function RegisterPage() {
           </p>
         </div>
 
+        <div className="mb-5 grid grid-cols-2 gap-1 rounded-lg border border-white/[0.14] bg-white/[0.04] p-1">
+          <button
+            type="button"
+            onClick={() => {
+              setAuthTab('email');
+              setError('');
+            }}
+            className={`py-2 rounded-md text-xs font-bold transition-colors ${
+              authTab === 'email' ? 'bg-white/[0.12] text-[#22d3ee]' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            Email &amp; Password
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setAuthTab('phone');
+              setError('');
+            }}
+            className={`py-2 rounded-md text-xs font-bold transition-colors ${
+              authTab === 'phone' ? 'bg-white/[0.12] text-[#22d3ee]' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            🇺🇬 Phone (+256)
+          </button>
+        </div>
+
         {error && (
           <div className="mb-5 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
             {error}
           </div>
         )}
 
+        {authTab === 'phone' ? (
+          <PhoneAuthPanel
+            mode="register"
+            onSuccess={() => {
+              addToast('Phone verified! Welcome to DLS ARENA.', 'success');
+              navigate('/dashboard');
+            }}
+          />
+        ) : (
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
@@ -207,6 +245,7 @@ export default function RegisterPage() {
             {submitting ? 'Creating Account...' : 'Register'}
           </button>
         </form>
+        )}
 
         <div className="my-5 flex items-center gap-3 text-xs text-slate-400">
           <div className="h-px flex-1 bg-white/[0.14]" />
